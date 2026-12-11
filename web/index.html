@@ -1,0 +1,2584 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0b1120" />
+  <title>UniKnect 基站信号巡检探针 · 蜂窝路测热力图看板</title>
+  <link rel="stylesheet" href="/vendor/leaflet.min.css" />
+  <link rel="stylesheet" href="/vendor/maplibre-gl.css" />
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --cyan: #06b6d4;
+      --orange: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      display: flex;
+    }
+    .leaflet-gl-layer, .leaflet-gl-layer canvas {
+      pointer-events: none;
+    }
+    .sidebar {
+      width: 372px;
+      min-width: 324px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      padding: 14px;
+      gap: 10px;
+      z-index: 900;
+    }
+    body.sidebar-collapsed .sidebar {
+      display: none;
+    }
+    .drawer-handle {
+      display: none;
+      width: 40px;
+      height: 4px;
+      border-radius: 999px;
+      background: #475569;
+      margin: -2px auto 4px;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .drawer-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.52);
+      backdrop-filter: blur(2px);
+      z-index: 850;
+    }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .btn-drawer-close {
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 12px;
+      line-height: 1.2;
+      cursor: pointer;
+    }
+    .main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      height: 100%;
+    }
+    #map, #fallbackCanvas {
+      flex: 1;
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+      background: #0f172a;
+    }
+    #fallbackCanvas { display: none; }
+    .mobile-kpi-bar {
+      display: none;
+      position: absolute;
+      top: calc(10px + env(safe-area-inset-top));
+      left: calc(52px + env(safe-area-inset-left));
+      right: calc(108px + env(safe-area-inset-right));
+      z-index: 650;
+      background: rgba(15, 23, 42, 0.88);
+      backdrop-filter: blur(8px);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 10px;
+      padding: 6px 10px;
+      font-size: 11px;
+      color: #e2e8f0;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      max-width: 340px;
+    }
+    .mobile-kpi-bar .mk-item {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      line-height: 1.2;
+    }
+    .mobile-kpi-bar .mk-lbl {
+      font-size: 9px;
+      color: var(--muted);
+    }
+    .mobile-kpi-bar .mk-val {
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .mk-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--muted);
+      flex-shrink: 0;
+    }
+    .mk-dot.ok { background: var(--green); box-shadow: 0 0 6px rgba(34,197,94,0.7); }
+    .mk-dot.warn { background: var(--orange); }
+    .mk-dot.err { background: var(--red); }
+    .map-overlay {
+      position: absolute;
+      top: calc(12px + env(safe-area-inset-top));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 645;
+      max-width: min(540px, calc(100% - 140px));
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      border-radius: 10px;
+      padding: 9px 13px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      display: none;
+      align-items: center;
+      gap: 10px;
+    }
+    .map-overlay.warn { border-color: rgba(245, 158, 11, 0.55); }
+    .map-overlay button { flex-shrink: 0; padding: 4px 8px; font-size: 11px; }
+    .tile-toast {
+      position: absolute;
+      bottom: calc(58px + env(safe-area-inset-bottom));
+      right: calc(14px + env(safe-area-inset-right));
+      z-index: 660;
+      background: rgba(15, 23, 42, 0.95);
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      color: #e2e8f0;
+      border-radius: 9px;
+      padding: 8px 12px;
+      font-size: 11.5px;
+      line-height: 1.45;
+      max-width: min(360px, calc(100vw - 28px));
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      display: none;
+    }
+    .tile-toast.err {
+      background: rgba(127, 29, 29, 0.94);
+      border-color: rgba(239, 68, 68, 0.6);
+      color: #fecaca;
+    }
+    .tile-toast-action {
+      display: inline-block;
+      margin-top: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      background: #0284c7;
+      color: #fff !important;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .map-fab-group {
+      position: absolute;
+      right: calc(12px + env(safe-area-inset-right));
+      top: calc(12px + env(safe-area-inset-top));
+      z-index: 655;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .map-fab {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      background: rgba(15, 23, 42, 0.92);
+      backdrop-filter: blur(8px);
+      color: #f8fafc;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      border-radius: 9px;
+      padding: 8px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+      cursor: pointer;
+      white-space: nowrap;
+      min-height: 36px;
+    }
+    .map-fab:hover:not(:disabled) {
+      background: rgba(30, 41, 59, 0.98);
+      border-color: #38bdf8;
+    }
+    .map-fab.active {
+      background: rgba(21, 128, 61, 0.95);
+      border-color: #4ade80;
+      color: #ffffff;
+    }
+    .map-hud {
+      position: absolute;
+      left: calc(10px + env(safe-area-inset-left));
+      bottom: calc(54px + env(safe-area-inset-bottom));
+      z-index: 640;
+      background: rgba(15, 23, 42, 0.84);
+      border: 1px solid rgba(51, 65, 85, 0.8);
+      border-radius: 6px;
+      padding: 4px 8px;
+      font-size: 11px;
+      color: #cbd5e1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      pointer-events: none;
+      max-width: calc(100vw - 120px);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .my-loc-pulse {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #2563eb;
+      border: 3px solid #ffffff;
+      box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.35), 0 2px 6px rgba(0, 0, 0, 0.5);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .header h1 {
+      font-size: 16px;
+      margin: 0;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .badge.ok { color: var(--green); border-color: rgba(34,197,94,0.4); background: rgba(34,197,94,0.1); }
+    .badge.warn { color: var(--orange); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.1); }
+    .badge.err { color: var(--red); border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.12); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .card-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 8px;
+      letter-spacing: 0.03em;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+    .kpi {
+      background: rgba(15, 23, 42, 0.6);
+      border: 1px solid rgba(51,65,85,0.7);
+      border-radius: 8px;
+      padding: 8px;
+      min-width: 0;
+    }
+    .kpi .label { font-size: 11px; color: var(--muted); }
+    .kpi .val { font-size: 17px; font-weight: 700; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi .sub { font-size: 11px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    select, input[type="text"] {
+      background: #0f172a;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 12px;
+      flex: 1;
+      min-width: 0;
+    }
+    .btn-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+    button {
+      background: #1d4ed8;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      font-weight: 500;
+      transition: opacity 0.15s;
+    }
+    button:hover:not(:disabled) { opacity: 0.9; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: #334155; color: #e2e8f0; }
+    button.danger { background: #991b1b; }
+    button.success { background: #15803d; }
+    .legend {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+    }
+    .legend-item { display: flex; align-items: center; gap: 4px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+    #sparkCanvas {
+      width: 100%;
+      height: 76px;
+      display: block;
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid rgba(51, 65, 85, 0.7);
+      border-radius: 6px;
+    }
+    .recent-list {
+      margin-top: 6px;
+      max-height: 112px;
+      overflow-y: auto;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .recent-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 3px 6px;
+      background: rgba(15, 23, 42, 0.55);
+      border-radius: 4px;
+      color: #cbd5e1;
+    }
+    .alerts-list {
+      max-height: 120px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11px;
+    }
+    .alert-item {
+      background: rgba(239, 68, 68, 0.12);
+      border-left: 3px solid var(--red);
+      padding: 6px 8px;
+      border-radius: 4px;
+    }
+    .subnet-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .subnet-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      background: rgba(15, 23, 42, 0.55);
+      border-radius: 4px;
+    }
+    .subnet-item a { color: var(--accent); text-decoration: none; }
+    .subnet-item a:hover { text-decoration: underline; }
+    .replay-bar {
+      background: rgba(17, 24, 39, 0.94);
+      border-top: 1px solid var(--border);
+      padding: 8px calc(14px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+    .replay-bar input[type="range"] { flex: 1; min-width: 60px; }
+    .checkbox-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    /* 移动端 & 平板通用：全屏地图优先 + 浮层抽屉面板 */
+    @media (max-width: 959px), (max-height: 540px) and (orientation: landscape) {
+      body {
+        display: block;
+      }
+      .main {
+        width: 100%;
+        height: 100vh;
+        height: 100dvh;
+      }
+      .mobile-kpi-bar {
+        display: flex;
+      }
+      body.drawer-open .drawer-backdrop {
+        display: block;
+      }
+      body.sidebar-collapsed .sidebar {
+        display: flex;
+      }
+      .map-overlay {
+        top: calc(58px + env(safe-area-inset-top));
+        max-width: calc(100vw - 24px);
+        font-size: 11px;
+        padding: 7px 10px;
+      }
+      .map-fab {
+        padding: 7px 10px;
+        font-size: 11.5px;
+        min-height: 36px;
+      }
+      .replay-bar {
+        padding: 6px calc(10px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
+        gap: 8px;
+        font-size: 11px;
+      }
+      #replayLabel {
+        min-width: 108px !important;
+        font-size: 11px;
+      }
+      #btnPlay {
+        min-width: 60px !important;
+        padding: 6px 8px;
+      }
+      .map-hud {
+        bottom: calc(48px + env(safe-area-inset-bottom));
+        font-size: 10px;
+        padding: 3px 6px;
+      }
+      .tile-toast {
+        bottom: calc(50px + env(safe-area-inset-bottom));
+        right: calc(10px + env(safe-area-inset-right));
+        left: calc(10px + env(safe-area-inset-left));
+        max-width: none;
+      }
+    }
+
+    /* 竖屏模式：底部上拉抽屉 (Bottom Sheet) */
+    @media (max-width: 959px) and (orientation: portrait) {
+      .sidebar {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        width: 100%;
+        min-width: 0;
+        max-height: 78dvh;
+        border-right: none;
+        border-top: 1px solid rgba(56, 189, 248, 0.35);
+        border-radius: 16px 16px 0 0;
+        padding: 10px 14px calc(16px + env(safe-area-inset-bottom));
+        box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.6);
+        transform: translateY(105%);
+        transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      body.drawer-open .sidebar {
+        transform: translateY(0);
+      }
+      .drawer-handle {
+        display: block;
+      }
+      .mobile-kpi-bar {
+        right: calc(96px + env(safe-area-inset-right));
+      }
+    }
+
+    /* 横屏模式（含大屏手机横屏）：左侧紧凑滑出抽屉 + 最大化地图视野 */
+    @media (orientation: landscape) and (max-height: 560px), (max-width: 959px) and (orientation: landscape) {
+      .sidebar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: min(330px, 84vw);
+        min-width: 0;
+        max-height: 100dvh;
+        border-right: 1px solid rgba(56, 189, 248, 0.35);
+        border-top: none;
+        border-radius: 0 14px 14px 0;
+        padding: calc(10px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left));
+        box-shadow: 8px 0 28px rgba(0, 0, 0, 0.6);
+        transform: translateX(-105%);
+        transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      body.drawer-open .sidebar {
+        transform: translateX(0);
+      }
+      .drawer-handle {
+        display: none;
+      }
+      .mobile-kpi-bar {
+        top: calc(8px + env(safe-area-inset-top));
+        padding: 4px 9px;
+        max-width: 300px;
+      }
+      .map-fab-group {
+        top: calc(8px + env(safe-area-inset-top));
+        right: calc(10px + env(safe-area-inset-right));
+        flex-direction: row;
+        gap: 6px;
+      }
+      .map-fab {
+        padding: 6px 9px;
+        min-height: 32px;
+        font-size: 11px;
+      }
+      .replay-bar {
+        padding: 4px calc(10px + env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
+      }
+      .map-hud {
+        bottom: calc(40px + env(safe-area-inset-bottom));
+      }
+      .tile-toast {
+        bottom: calc(44px + env(safe-area-inset-bottom));
+        left: auto;
+        max-width: 360px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="drawerBackdrop" class="drawer-backdrop"></div>
+  <aside class="sidebar">
+    <div id="drawerHandle" class="drawer-handle" title="点击收起面板"></div>
+    <div class="header">
+      <div>
+        <h1>基站信号巡检探针</h1>
+        <div style="font-size:11px;color:var(--muted);margin-top:2px;">UniKnect Gen1 Pro · EC200U LTE + GNSS</div>
+      </div>
+      <div class="header-actions">
+        <span id="connBadge" class="badge">初始化...</span>
+        <button id="btnDrawerClose" class="btn-drawer-close" title="收起控制面板">✕</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>实时射频与状态</span>
+        <span id="freshnessTag" style="color:var(--accent);font-weight:500;">等待数据</span>
+      </div>
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="label">RSRP / CSQ估算</div>
+          <div class="val" id="kpiRsrp">-- dBm</div>
+          <div class="sub" id="kpiCsq">CSQ: -- | 等级: --</div>
+        </div>
+        <div class="kpi">
+          <div class="label">SINR / 服务小区</div>
+          <div class="val" id="kpiSinr">-- dB</div>
+          <div class="sub" id="kpiCell">小区: -- | 运动: --</div>
+        </div>
+        <div class="kpi">
+          <div class="label">GNSS 定位</div>
+          <div class="val" id="kpiGnss">--</div>
+          <div class="sub" id="kpiSat">卫星: -- | HDOP: --</div>
+        </div>
+        <div class="kpi">
+          <div class="label">样点 / 补传统计</div>
+          <div class="val" id="kpiTotal">0</div>
+          <div class="sub" id="kpiBackfill">补传: 0 | 环境: --</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>实时射频趋势（含室内无FIX）</span>
+        <span id="liveModeTag" style="color:var(--muted);font-size:11px;">--</span>
+      </div>
+      <canvas id="sparkCanvas" width="330" height="76"></canvas>
+      <div id="recentList" class="recent-list">
+        <div style="color:var(--muted);">暂无采样帧</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">数据源与图层控制</div>
+      <div class="controls">
+        <div class="row">
+          <span>数据源</span>
+          <select id="dataSourceSelect">
+            <option value="backend">本地/云端汇聚服务 (/api/*)</option>
+            <option value="mqtt">浏览器直连 MQTT WebSocket</option>
+          </select>
+        </div>
+        <div class="row" id="mqttUrlRow" style="display:none;">
+          <span>WS地址</span>
+          <input id="mqttWsInput" type="text" value="wss://broker.emqx.io:8084/mqtt" />
+          <button id="btnMqttConnect" class="secondary" style="padding:5px 8px;">连接</button>
+        </div>
+        <div id="mqttCmdPanel" style="display:none;flex-direction:column;gap:6px;padding:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.3);border-radius:6px;">
+          <div class="row">
+            <span style="color:var(--accent);font-weight:600;">板载远程控制</span>
+            <input id="cmdDevInput" type="text" value="probe_01" style="max-width:110px;" />
+          </div>
+          <div class="btn-grid">
+            <button id="btnCmdSync" class="success" style="padding:5px 6px;font-size:11px;">📥 拉取板载历史</button>
+            <button id="btnCmdStatus" class="secondary" style="padding:5px 6px;font-size:11px;">📊 查询板载状态</button>
+            <button id="btnCmdSample" class="secondary" style="padding:5px 6px;font-size:11px;">⚡ 立即采样</button>
+            <button id="btnCmdClearTrip" class="danger" style="padding:5px 6px;font-size:11px;">🧹 清板载行程</button>
+          </div>
+          <div id="boardEdgeStatus" style="font-size:11px;color:var(--muted);">脱离电脑模式：直接通过 4G MQTT 与板子通信</div>
+        </div>
+        <div class="row">
+          <span>设备筛选</span>
+          <select id="deviceFilter">
+            <option value="">全部设备</option>
+          </select>
+        </div>
+        <div class="row">
+          <span>底图 & 坐标</span>
+          <select id="basemapSelect">
+            <option value="vec_liberty" selected>✨ 真矢量高清地图·Z22无损放大+地名 (WGS-84)</option>
+            <option value="vec_dark">✨ 真矢量暗色路测·Z22无损放大 (WGS-84)</option>
+            <option value="gaode">高德地图·最全国内中文POI (GCJ-02)</option>
+            <option value="gaode_sat">高德卫星+中文路网地名 (GCJ-02)</option>
+            <option value="arcgis_sat">ArcGIS 高清卫星 Z19 (WGS-84)</option>
+          </select>
+        </div>
+        <div class="row">
+          <span>HDOP 上限</span>
+          <select id="hdopSelect">
+            <option value="0" selected>不限 (显示全部FIX·窗边推荐)</option>
+            <option value="20">≤ 20 (室内/宽松)</option>
+            <option value="6">≤ 6 (户外精细路测)</option>
+            <option value="3">≤ 3 (高精度)</option>
+          </select>
+        </div>
+        <div class="row">
+          <span>聚合网格</span>
+          <select id="gridSizeSelect">
+            <option value="10">10 m 超精细栅格</option>
+            <option value="20">20 m 街道精细栅格</option>
+            <option value="50">50 m 常规栅格</option>
+            <option value="80" selected>80 m 标准栅格</option>
+            <option value="150">150 m 宏观栅格</option>
+          </select>
+        </div>
+        <div class="row">
+          <span>着色维度</span>
+          <select id="colorBySelect">
+            <option value="rsrp" selected>按 RSRP 信号强度</option>
+            <option value="cell">按服务小区 Cell ID 分层</option>
+          </select>
+        </div>
+        <div class="row">
+          <label class="checkbox-label"><input type="checkbox" id="chkHeat" checked /> 热力图层</label>
+          <label class="checkbox-label"><input type="checkbox" id="chkGrid" checked /> 网格聚合</label>
+          <label class="checkbox-label"><input type="checkbox" id="chkDots" checked /> 散点轨迹</label>
+        </div>
+        <div class="row">
+          <label class="checkbox-label"><input type="checkbox" id="chkOnlyFix" checked /> 过滤无FIX</label>
+          <label class="checkbox-label"><input type="checkbox" id="chkFilterDwell" /> 过滤停留点</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">信号覆盖色阶图例</div>
+      <div class="legend">
+        <div class="legend-item"><span class="dot" style="background:#22c55e"></span>≥-85 极佳</div>
+        <div class="legend-item"><span class="dot" style="background:#06b6d4"></span>-85~-100 良</div>
+        <div class="legend-item"><span class="dot" style="background:#f59e0b"></span>-100~-110 边</div>
+        <div class="legend-item"><span class="dot" style="background:#ef4444"></span>&lt;-110 弱</div>
+        <div class="legend-item"><span class="dot" style="background:#a855f7;border:2px solid #fff"></span>断网补传</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">操作与数据导出</div>
+      <div class="btn-grid">
+        <button id="btnSimulate" class="success">▶ 生成演示路测</button>
+        <button id="btnFit" class="secondary">⌖ 缩放至轨迹</button>
+        <button id="btnExportCsv" class="secondary">⬇ 导出 CSV</button>
+        <button id="btnExportGeo" class="secondary">⬇ 导出 GeoJSON</button>
+        <button id="btnClearSim" class="secondary">🧹 仅清仿真</button>
+        <button id="btnClear" class="danger">✕ 清空全部</button>
+      </div>
+      <div id="standaloneDownloadRow" style="margin-top:8px;font-size:11px;color:var(--muted);display:flex;justify-content:space-between;align-items:center;">
+        <span>外出免电脑手机直连版：</span>
+        <a href="/mobile_standalone.html" download="cell_probe_mobile.html" style="color:var(--accent);text-decoration:none;font-weight:600;">📱 下载单文件看板</a>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>弱覆盖连续告警</span>
+        <span id="alertCountBadge" class="badge">0</span>
+      </div>
+      <div id="alertsList" class="alerts-list">
+        <div style="color:var(--muted);">暂无弱信号告警（连续3点 RSRP &lt; -105 dBm 触发）</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>本机全部子网访问地址</span>
+        <span id="subnetCountBadge" class="badge">0</span>
+      </div>
+      <div id="subnetList" class="subnet-list">
+        <div style="color:var(--muted);">正在探测本地网卡子网...</div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div id="mobileKpiBar" class="mobile-kpi-bar" title="点击展开详细面板">
+      <span id="mkDot" class="mk-dot"></span>
+      <div class="mk-item">
+        <span class="mk-lbl">RSRP</span>
+        <span id="mkRsrp" class="mk-val">--</span>
+      </div>
+      <div class="mk-item">
+        <span class="mk-lbl">SINR</span>
+        <span id="mkSinr" class="mk-val">--</span>
+      </div>
+      <div class="mk-item">
+        <span class="mk-lbl">GNSS</span>
+        <span id="mkFix" class="mk-val">--</span>
+      </div>
+    </div>
+    <div id="mapOverlay" class="map-overlay"></div>
+    <div class="map-fab-group">
+      <button id="btnToggleDrawer" class="map-fab" title="展开/收起控制面板">☰ 面板</button>
+      <button id="btnLocateMe" class="map-fab" title="定位到我当前的位置（支持 iOS/安卓高精度 GPS 与板载 GNSS 双兜底）">📍 定位</button>
+      <button id="btnFollowMe" class="map-fab" title="开启/关闭实时连续 GPS 跟随">🧭 跟随</button>
+    </div>
+    <div id="mapHud" class="map-hud">Z-- · 拖动或缩放查看实时坐标</div>
+    <div id="tileToast" class="tile-toast"></div>
+    <div id="map"></div>
+    <canvas id="fallbackCanvas"></canvas>
+    <div class="replay-bar">
+      <button id="btnPlay" class="secondary" style="min-width:74px;">▶ 回放</button>
+      <input id="replaySlider" type="range" min="0" max="0" value="0" />
+      <span id="replayLabel" style="min-width:160px;text-align:right;color:var(--muted);">全部实时 (0/0)</span>
+    </div>
+  </main>
+
+  <script src="/vendor/leaflet.min.js"></script>
+  <script src="/vendor/maplibre-gl.js"></script>
+  <script src="/vendor/leaflet-maplibre-gl.js"></script>
+  <script src="/vendor/leaflet-heat.js"></script>
+  <script src="/vendor/mqtt.min.js"></script>
+  <script>
+    const LAST_REAL_LOC_KEY = "uniknect_last_real_loc_v1";
+    const DEFAULT_MQTT_WS_URL = "wss://broker.emqx.io:8084/mqtt";
+    // 如已自建带 HTTPS/WSS 反代的云服务器，可在此填入自定义源站（例如 "https://probe.example.com"）
+    const CLOUD_HTTPS_ORIGIN = "";
+    const MAX_MQTT_POINTS = 5000;
+
+    const state = {
+      source: "backend",
+      points: [],
+      recent: [],
+      grid: [],
+      alerts: [],
+      stats: null,
+      accessUrls: [],
+      replayIndex: null,
+      playing: false,
+      playTimer: null,
+      mqttClient: null,
+      leafletReady: typeof window.L !== "undefined",
+      glLayer: null,
+      hasCentered: false,
+      centeredScope: null,
+      userGeo: null,
+      geoWatchId: null,
+      followingMe: false,
+      fetchSeq: 0,
+      abortCtrl: null,
+      popupOpen: false,
+      deferredRender: false,
+      lastMapSignature: "",
+      tileErrorCount: 0,
+      mqttAllPoints: [],
+      mqttSeenKeys: new Set(),
+      myLocation: null, // { lat, lon, accuracy, sourceLabel } (WGS-84)
+    };
+
+    function escapeHtml(val) {
+      return String(val ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function isGcjBasemap(bm) {
+      return bm === "gaode" || bm === "gaode_sat";
+    }
+
+    function isIOS() {
+      const ua = navigator.userAgent || "";
+      return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    }
+
+    function isAndroid() {
+      return /Android/i.test(navigator.userAgent || "");
+    }
+
+    function isCompactViewport() {
+      return window.innerWidth <= 959 || (window.innerHeight <= 560 && window.innerWidth > window.innerHeight);
+    }
+
+    let _webglSupportedCache = null;
+    function supportsWebGL() {
+      if (_webglSupportedCache !== null) return _webglSupportedCache;
+      try {
+        const cvs = document.createElement("canvas");
+        const gl = cvs.getContext("webgl2") || cvs.getContext("webgl") || cvs.getContext("experimental-webgl");
+        _webglSupportedCache = !!gl;
+      } catch (_) {
+        _webglSupportedCache = false;
+      }
+      return _webglSupportedCache;
+    }
+
+    function getVectorLibertyStyleUrl() {
+      if (window.location.protocol === "https:") {
+        return "/vec-ofm/styles/liberty";
+      }
+      if (CLOUD_HTTPS_ORIGIN) {
+        return `${CLOUD_HTTPS_ORIGIN.replace(/\/$/, "")}/vec-ofm/styles/liberty`;
+      }
+      return "https://tiles.openfreemap.org/styles/liberty";
+    }
+
+    function syncConnBadge(text, levelCls) {
+      const badge = document.getElementById("connBadge");
+      if (badge) {
+        badge.innerText = text;
+        badge.className = levelCls ? `badge ${levelCls}` : "badge";
+      }
+      const mkDot = document.getElementById("mkDot");
+      if (mkDot) {
+        mkDot.className = levelCls ? `mk-dot ${levelCls}` : "mk-dot";
+      }
+    }
+
+    function formatLocalTime(ts, utc) {
+      let ms = null;
+      if (ts != null && Number.isFinite(Number(ts)) && Number(ts) > 1000000000) {
+        ms = Number(ts) * 1000;
+      } else if (utc) {
+        const parsed = Date.parse(utc);
+        if (!Number.isNaN(parsed)) ms = parsed;
+      }
+      if (ms === null) return String(utc || ts || "--");
+      const d = new Date(ms);
+      const p2 = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}`;
+    }
+
+    function formatShortTime(ts, utc) {
+      const full = formatLocalTime(ts, utc);
+      return full.length >= 19 ? full.slice(11, 19) : full;
+    }
+
+    function loadSavedRealLoc() {
+      try {
+        const raw = localStorage.getItem(LAST_REAL_LOC_KEY);
+        if (!raw) return null;
+        const obj = JSON.parse(raw);
+        if (obj && Number.isFinite(obj.lat) && Number.isFinite(obj.lon)) return obj;
+      } catch (_) {}
+      return null;
+    }
+
+    function saveRealLoc(lat, lon) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+      try {
+        localStorage.setItem(LAST_REAL_LOC_KEY, JSON.stringify({ lat, lon, savedAt: Date.now() }));
+      } catch (_) {}
+    }
+
+    // 颜色映射：按 LTE RSRP 划分 4 级，或按 Cell ID 稳定分色
+    const CELL_PALETTE = ["#38bdf8", "#a855f7", "#ec4899", "#22c55e", "#f59e0b", "#14b8a6", "#f97316", "#6366f1"];
+    function cellColor(cellId) {
+      if (!cellId) return "#64748b";
+      let h = 0;
+      const s = String(cellId);
+      for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+      return CELL_PALETTE[h % CELL_PALETTE.length];
+    }
+
+    function pointDisplayColor(pt) {
+      const mode = document.getElementById("colorBySelect").value;
+      if (mode === "cell") return cellColor(pt.cell_id || pt.dominant_cell_id);
+      return rsrpColor(pt.rsrp != null ? pt.rsrp : pt.avg_rsrp);
+    }
+
+    function rsrpColor(rsrp) {
+      if (rsrp === null || rsrp === undefined) return "#64748b";
+      if (rsrp >= -85) return "#22c55e";
+      if (rsrp >= -100) return "#06b6d4";
+      if (rsrp >= -110) return "#f59e0b";
+      return "#ef4444";
+    }
+
+    function rsrpToIntensity(rsrp) {
+      if (rsrp === null || rsrp === undefined) return 0.2;
+      if (rsrp <= -120) return 0.15;
+      if (rsrp >= -70) return 1.0;
+      return Math.max(0.15, Math.min(1.0, (rsrp + 120) / 50));
+    }
+
+    // WGS84 -> GCJ02 前端兜底（与设备端完全同源算法）
+    function wgsToGcj(lat, lon) {
+      if (lon < 72.004 || lon > 137.8347 || lat < 0.8293 || lat > 55.8271) return [lat, lon];
+      const pi = Math.PI, a = 6378245.0, ee = 0.00669342162296594323;
+      const tLat = (x, y) => {
+        let r = -100 + 2*x + 3*y + 0.2*y*y + 0.1*x*y + 0.2*Math.sqrt(Math.abs(x));
+        r += (20*Math.sin(6*x*pi) + 20*Math.sin(2*x*pi))*2/3;
+        r += (20*Math.sin(y*pi) + 40*Math.sin(y/3*pi))*2/3;
+        r += (160*Math.sin(y/12*pi) + 320*Math.sin(y*pi/30))*2/3;
+        return r;
+      };
+      const tLon = (x, y) => {
+        let r = 300 + x + 2*y + 0.1*x*x + 0.1*x*y + 0.1*Math.sqrt(Math.abs(x));
+        r += (20*Math.sin(6*x*pi) + 20*Math.sin(2*x*pi))*2/3;
+        r += (20*Math.sin(x*pi) + 40*Math.sin(x/3*pi))*2/3;
+        r += (150*Math.sin(x/12*pi) + 300*Math.sin(x/30*pi))*2/3;
+        return r;
+      };
+      let dLat = tLat(lon - 105, lat - 35), dLon = tLon(lon - 105, lat - 35);
+      const radLat = lat / 180 * pi;
+      let magic = 1 - ee * Math.sin(radLat) ** 2;
+      const sqrtMagic = Math.sqrt(magic);
+      dLat = (dLat * 180) / ((a * (1 - ee)) / (magic * sqrtMagic) * pi);
+      dLon = (dLon * 180) / (a / sqrtMagic * Math.cos(radLat) * pi);
+      return [Number((lat + dLat).toFixed(6)), Number((lon + dLon).toFixed(6))];
+    }
+
+    function getCoordPair(pt) {
+      const bm = document.getElementById("basemapSelect").value;
+      if (isGcjBasemap(bm)) {
+        if (pt.gcj_lat != null && pt.gcj_lon != null) return [pt.gcj_lat, pt.gcj_lon];
+        if (pt.lat != null && pt.lon != null) return wgsToGcj(pt.lat, pt.lon);
+      }
+      return [pt.lat, pt.lon];
+    }
+
+    // 初始化 Leaflet 地图或无网 Canvas 兜底
+    const MAP_MAX_ZOOM = 22;
+    let map, tileGroup, heatLayer, gridLayer, trackLayer, dotLayer, myLocLayer;
+    const tileUrls = {
+      vec_liberty: {
+        type: "vector",
+        styleUrl: getVectorLibertyStyleUrl(),
+        attr: "© OpenFreeMap · OpenStreetMap 真矢量(Z22无损)",
+      },
+      vec_dark: {
+        type: "vector",
+        styleUrl: "https://tiles.basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+        attr: "© CARTO · OpenStreetMap 暗色真矢量(Z22无损)",
+      },
+      gaode: {
+        type: "raster",
+        // webrd0{1..4} scale=2 style=8 完整展示中文地名、道路名、楼栋与 POI 图标；maxNativeZoom=18 配合 maxZoom=22 永不白屏
+        layers: [
+          {
+            url: "https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x={x}&y={y}&z={z}",
+            subdomains: "1234",
+            maxNativeZoom: 18,
+            attr: "© 高德地图",
+          },
+        ],
+      },
+      gaode_sat: {
+        type: "raster",
+        // 卫星影像(style=6) + 透明中文路网/地名/POI标注(scl=1&style=8)，Z18 原生最高精度，Z19~Z22 平滑放大不白屏
+        layers: [
+          {
+            url: "https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}",
+            subdomains: "1234",
+            maxNativeZoom: 18,
+            attr: "© 高德卫星",
+          },
+          {
+            url: "https://wprd0{s}.is.autonavi.com/appmaptile?x={x}&y={y}&z={z}&lang=zh_cn&size=1&scl=1&style=8",
+            subdomains: "1234",
+            maxNativeZoom: 18,
+            attr: "",
+          },
+        ],
+      },
+      arcgis_sat: {
+        type: "raster",
+        layers: [
+          {
+            url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            subdomains: "abc",
+            maxNativeZoom: 19,
+            attr: "© Esri World Imagery",
+          },
+        ],
+      },
+    };
+
+    let toastHideTimer = null;
+    function showMapToast(msg, isError = false, durationMs = 4500, action = null) {
+      const toast = document.getElementById("tileToast");
+      if (!toast) return;
+      toast.className = isError ? "tile-toast err" : "tile-toast";
+      toast.textContent = "";
+      const txtDiv = document.createElement("div");
+      txtDiv.textContent = msg;
+      toast.appendChild(txtDiv);
+      if (action && action.label && action.href) {
+        const a = document.createElement("a");
+        a.className = "tile-toast-action";
+        a.href = action.href;
+        a.textContent = action.label;
+        toast.appendChild(a);
+      }
+      toast.style.display = "block";
+      if (toastHideTimer) clearTimeout(toastHideTimer);
+      if (durationMs > 0) {
+        toastHideTimer = setTimeout(() => { toast.style.display = "none"; }, durationMs);
+      }
+    }
+
+    let resizeTimerA = null;
+    let resizeTimerB = null;
+    function scheduleMapResize() {
+      if (!state.leafletReady || !map) return;
+      const doResize = () => {
+        try { map.invalidateSize({ animate: false }); } catch (_) {}
+        try {
+          if (state.glLayer && typeof state.glLayer.getMaplibreMap === "function") {
+            const glMap = state.glLayer.getMaplibreMap();
+            if (glMap) glMap.resize();
+          }
+        } catch (_) {}
+      };
+      if (resizeTimerA) clearTimeout(resizeTimerA);
+      if (resizeTimerB) clearTimeout(resizeTimerB);
+      resizeTimerA = setTimeout(doResize, 60);
+      resizeTimerB = setTimeout(doResize, 320);
+    }
+
+    function setDrawerOpen(open) {
+      if (isCompactViewport()) {
+        document.body.classList.toggle("drawer-open", !!open);
+      } else {
+        document.body.classList.toggle("sidebar-collapsed", !open);
+      }
+      scheduleMapResize();
+    }
+
+    function toggleDrawer() {
+      if (isCompactViewport()) {
+        setDrawerOpen(!document.body.classList.contains("drawer-open"));
+      } else {
+        setDrawerOpen(document.body.classList.contains("sidebar-collapsed"));
+      }
+    }
+
+    function setBasemapLayers(bmKey) {
+      if (!state.leafletReady || !tileGroup) return;
+      tileGroup.clearLayers();
+      state.glLayer = null;
+      const cfg = tileUrls[bmKey] || tileUrls.gaode;
+      state.tileErrorCount = 0;
+
+      if (cfg.type === "vector") {
+        if (!supportsWebGL() || typeof window.maplibregl === "undefined" || typeof L.maplibreGL !== "function") {
+          const sel = document.getElementById("basemapSelect");
+          if (sel) sel.value = "gaode";
+          showMapToast("当前浏览器未启用 WebGL，已自动回退至「高德中文POI地图」", false, 5000);
+          setBasemapLayers("gaode");
+          return;
+        }
+        try {
+          const glLayer = L.maplibreGL({
+            style: cfg.styleUrl,
+            interactive: false,
+            maxZoom: MAP_MAX_ZOOM,
+            attribution: cfg.attr || "",
+          });
+          glLayer.addTo(tileGroup);
+          state.glLayer = glLayer;
+
+          const glMap = glLayer.getMaplibreMap ? glLayer.getMaplibreMap() : null;
+          if (glMap) {
+            let styleLoaded = false;
+            let errCount = 0;
+            glMap.on("style.load", () => {
+              styleLoaded = true;
+              errCount = 0;
+            });
+            glMap.on("error", () => {
+              errCount += 1;
+              if (!styleLoaded && errCount >= 2 && document.getElementById("basemapSelect").value === bmKey) {
+                const sel = document.getElementById("basemapSelect");
+                if (sel) sel.value = "gaode";
+                showMapToast(`矢量底图 (${bmKey}) 网络加载失败，已自动切换至「高德中文POI地图」`, true, 6000);
+                setBasemapLayers("gaode");
+                renderMyLocationMarker();
+                updateMapHud();
+                if (state.source === "backend") refreshFromBackend(true);
+                else { applyMqttClientFilters(); renderMap(true); }
+              }
+            });
+          }
+          scheduleMapResize();
+          return;
+        } catch (_) {
+          const sel = document.getElementById("basemapSelect");
+          if (sel) sel.value = "gaode";
+          showMapToast("WebGL 矢量引擎初始化失败，已自动回退至「高德中文POI地图」", true, 5500);
+          setBasemapLayers("gaode");
+          return;
+        }
+      }
+
+      (cfg.layers || []).forEach((item, idx) => {
+        const layer = L.tileLayer(item.url, {
+          maxZoom: MAP_MAX_ZOOM,
+          maxNativeZoom: item.maxNativeZoom,
+          subdomains: item.subdomains || "abc",
+          attribution: item.attr || "",
+        });
+        if (idx === 0) {
+          layer.on("tileerror", () => {
+            state.tileErrorCount += 1;
+            if (state.tileErrorCount >= 4) {
+              showMapToast(`当前底图 (${bmKey}) 瓦片加载受限，建议切换「真矢量高清地图」或「高德地图」`, true, 6000);
+            }
+          });
+          layer.on("tileload", () => {
+            state.tileErrorCount = 0;
+          });
+        }
+        layer.addTo(tileGroup);
+      });
+    }
+
+    function updateMapHud() {
+      const hud = document.getElementById("mapHud");
+      if (!hud || !map) return;
+      const c = map.getCenter();
+      const z = map.getZoom();
+      const bm = document.getElementById("basemapSelect").value;
+      const cfg = tileUrls[bm] || {};
+      const coordTag = isGcjBasemap(bm) ? "GCJ-02" : "WGS-84";
+      const engineTag = cfg.type === "vector" ? "真矢量" : "栅格";
+      hud.innerText = `Z${z.toFixed(1)} · ${engineTag} · ${c.lat.toFixed(6)}, ${c.lng.toFixed(6)} (${coordTag})`;
+    }
+
+    function renderMyLocationMarker() {
+      if (!state.leafletReady || !myLocLayer) return;
+      myLocLayer.clearLayers();
+      const loc = state.myLocation;
+      if (!loc || !Number.isFinite(loc.lat) || !Number.isFinite(loc.lon)) return;
+      const bm = document.getElementById("basemapSelect").value;
+      const pos = isGcjBasemap(bm) ? wgsToGcj(loc.lat, loc.lon) : [loc.lat, loc.lon];
+
+      if (loc.accuracy && Number.isFinite(loc.accuracy) && loc.accuracy > 0) {
+        L.circle(pos, {
+          radius: Math.min(loc.accuracy, 2000),
+          color: "#3b82f6",
+          weight: 1.5,
+          fillColor: "#3b82f6",
+          fillOpacity: 0.14,
+          interactive: false,
+        }).addTo(myLocLayer);
+      }
+
+      const icon = L.divIcon({
+        className: "",
+        html: '<div class="my-loc-pulse"></div>',
+        iconSize: [16, 16],
+        iconAnchor: [8, 8],
+      });
+      const accTxt = loc.accuracy ? `±${Math.round(loc.accuracy)} m` : "未知";
+      L.marker(pos, { icon, zIndexOffset: 1000 })
+        .bindPopup(`
+          <div style="font-size:12px;line-height:1.55;">
+            <b>📍 我的当前位置</b><br/>
+            来源: ${escapeHtml(loc.sourceLabel || "定位")}<br/>
+            精度: ${escapeHtml(accTxt)}<br/>
+            WGS-84: ${loc.lat.toFixed(6)}, ${loc.lon.toFixed(6)}
+          </div>
+        `)
+        .addTo(myLocLayer);
+    }
+
+    function focusOnMyLocation(lat, lon, accuracy, sourceLabel, zoom = 18, silentToast = false) {
+      state.myLocation = { lat, lon, accuracy, sourceLabel };
+      state.userGeo = { lat, lon };
+      state.hasCentered = true;
+      state.centeredScope = "my_loc";
+      renderMyLocationMarker();
+      if (state.leafletReady && map) {
+        const bm = document.getElementById("basemapSelect").value;
+        const pos = isGcjBasemap(bm) ? wgsToGcj(lat, lon) : [lat, lon];
+        const targetZoom = zoom != null ? Math.min(MAP_MAX_ZOOM, Math.max(map.getZoom(), zoom)) : map.getZoom();
+        map.flyTo(pos, targetZoom, { duration: 0.65 });
+      }
+      if (!silentToast) {
+        const accTxt = accuracy ? `（精度 ±${Math.round(accuracy)}m）` : "";
+        showMapToast(`📍 已定位：${sourceLabel}${accTxt}`, false, 4000);
+      }
+    }
+
+    function getOsPermissionHint() {
+      if (isIOS()) {
+        return "iOS 定位权限被拒：请前往「设置 → 隐私与安全性 → 定位服务 → Safari 网站 → 使用App期间」，并打开「精确位置」";
+      }
+      if (isAndroid()) {
+        return "安卓定位权限被拒：请点击浏览器地址栏左侧图标 → 权限 → 位置信息 → 允许，并确认手机系统定位已开启";
+      }
+      return "浏览器定位权限被拒绝：请点击地址栏左侧锁图标允许位置权限后重试";
+    }
+
+    function getHttpsUpgradeAction() {
+      let origin = CLOUD_HTTPS_ORIGIN ? CLOUD_HTTPS_ORIGIN.replace(/\/$/, "") : "";
+      if (!origin && Array.isArray(state.accessUrls)) {
+        const entry = state.accessUrls.find(u => u && typeof u.url === "string" && u.url.startsWith("https://"));
+        if (entry) origin = entry.url.replace(/\/$/, "");
+      }
+      if (!origin) return null;
+      const pathAndQuery = (window.location.pathname && window.location.pathname.startsWith("/"))
+        ? `${window.location.pathname}${window.location.search || ""}`
+        : "/";
+      return {
+        label: "🔒 切换 HTTPS 启用手机精准定位",
+        href: `${origin}${pathAndQuery}`,
+      };
+    }
+
+    function fallbackLocateToBoard(reason, action = null) {
+      const realLatest = (state.stats && state.stats.real_latest) || loadSavedRealLoc();
+      if (realLatest && Number.isFinite(realLatest.lat) && Number.isFinite(realLatest.lon)) {
+        const estAcc = realLatest.hdop ? Number(realLatest.hdop) * 5.0 : 25;
+        focusOnMyLocation(realLatest.lat, realLatest.lon, estAcc, "板载 GNSS 实测坐标", 18, true);
+        showMapToast(
+          reason ? `📍 已回退定位至板载 GNSS（${reason}）` : "📍 已定位至板载 GNSS 实测坐标",
+          false,
+          action ? 9000 : 5500,
+          action
+        );
+      } else {
+        showMapToast(
+          reason
+            ? `无法获取浏览器 GPS：${reason}；当前也尚无板载 GNSS 坐标`
+            : "暂未获取到位置，请允许浏览器定位权限或将开发板 GNSS 天线移至窗外",
+          true,
+          action ? 10000 : 7500,
+          action
+        );
+      }
+    }
+
+    function locateMeInteractive() {
+      const btn = document.getElementById("btnLocateMe");
+      if (!navigator.geolocation) {
+        fallbackLocateToBoard("当前浏览器不支持 Geolocation 接口");
+        return;
+      }
+      if (!window.isSecureContext) {
+        fallbackLocateToBoard(
+          "当前为非 HTTPS 网页，iOS/安卓浏览器会拦截 GPS 权限",
+          getHttpsUpgradeAction()
+        );
+        return;
+      }
+
+      if (btn) {
+        btn.disabled = true;
+        btn.innerText = "⏳ 定位中";
+      }
+      // 必须在点击事件同步调用，满足 iOS Safari 用户手势授权要求
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (btn) { btn.disabled = false; btn.innerText = "📍 定位"; }
+          focusOnMyLocation(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            pos.coords.accuracy,
+            isIOS() ? "iOS 高精度 GPS" : (isAndroid() ? "安卓高精度 GPS" : "浏览器高精度定位"),
+            pos.coords.accuracy && pos.coords.accuracy <= 60 ? 19 : 17
+          );
+        },
+        (err) => {
+          if (btn) { btn.disabled = false; btn.innerText = "📍 定位"; }
+          let reason = "浏览器定位不可用";
+          if (err && err.code === 1) reason = getOsPermissionHint();
+          else if (err && err.code === 2) reason = "无法获取位置信号（请开启手机系统定位/移近室外）";
+          else if (err && err.code === 3) reason = "定位请求超时（请检查手机 GPS 信号）";
+          fallbackLocateToBoard(reason);
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 5000 }
+      );
+    }
+
+    function stopFollowMe(silent = false) {
+      if (state.geoWatchId !== null && navigator.geolocation) {
+        try { navigator.geolocation.clearWatch(state.geoWatchId); } catch (_) {}
+      }
+      state.geoWatchId = null;
+      state.followingMe = false;
+      const btn = document.getElementById("btnFollowMe");
+      if (btn) {
+        btn.classList.remove("active");
+        btn.innerText = "🧭 跟随";
+      }
+      if (!silent) {
+        showMapToast("已关闭实时 GPS 跟随", false, 2500);
+      }
+    }
+
+    function toggleFollowMe() {
+      if (state.followingMe) {
+        stopFollowMe(false);
+        return;
+      }
+      if (!navigator.geolocation) {
+        fallbackLocateToBoard("当前浏览器不支持连续定位");
+        return;
+      }
+      if (!window.isSecureContext) {
+        fallbackLocateToBoard(
+          "连续 GPS 跟随需在 HTTPS 安全页面下启用",
+          getHttpsUpgradeAction()
+        );
+        return;
+      }
+      const btn = document.getElementById("btnFollowMe");
+      state.followingMe = true;
+      if (btn) {
+        btn.classList.add("active");
+        btn.innerText = "🧭 跟随中";
+      }
+      showMapToast("🧭 已开启实时高精度 GPS 跟随（步行/驾车自动更新位置）", false, 3500);
+
+      let firstFix = true;
+      state.geoWatchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          const acc = pos.coords.accuracy;
+          focusOnMyLocation(
+            pos.coords.latitude,
+            pos.coords.longitude,
+            acc,
+            isIOS() ? "iOS 实时 GPS" : (isAndroid() ? "安卓实时 GPS" : "实时 GPS"),
+            firstFix ? (acc && acc <= 60 ? 19 : 17) : null,
+            !firstFix
+          );
+          firstFix = false;
+        },
+        (err) => {
+          stopFollowMe(true);
+          let reason = "实时定位中断";
+          if (err && err.code === 1) reason = getOsPermissionHint();
+          else if (err && err.code === 2) reason = "GPS 信号丢失";
+          else if (err && err.code === 3) reason = "GPS 响应超时";
+          fallbackLocateToBoard(reason);
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 3000 }
+      );
+    }
+
+    if (state.leafletReady) {
+      const savedLoc = loadSavedRealLoc();
+      const initBm = document.getElementById("basemapSelect").value;
+      let initCenter = [30.5, 108.0];
+      let initZoom = 4;
+      if (savedLoc) {
+        initCenter = isGcjBasemap(initBm) ? wgsToGcj(savedLoc.lat, savedLoc.lon) : [savedLoc.lat, savedLoc.lon];
+        initZoom = 16;
+        state.centeredScope = "saved";
+      }
+      map = L.map("map", {
+        maxZoom: MAP_MAX_ZOOM,
+        zoomSnap: 0.5,
+        zoomDelta: 0.5,
+      }).setView(initCenter, initZoom);
+      L.control.scale({ metric: true, imperial: false, position: "bottomleft" }).addTo(map);
+      tileGroup = L.layerGroup().addTo(map);
+      setBasemapLayers(initBm);
+      gridLayer = L.layerGroup().addTo(map);
+      trackLayer = L.layerGroup().addTo(map);
+      dotLayer = L.layerGroup().addTo(map);
+      myLocLayer = L.layerGroup().addTo(map);
+
+      map.on("move zoomend", updateMapHud);
+      updateMapHud();
+
+      map.on("popupopen", () => { state.popupOpen = true; });
+      map.on("popupclose", () => {
+        state.popupOpen = false;
+        if (state.deferredRender) {
+          state.deferredRender = false;
+          renderMap(true);
+        }
+      });
+
+      if (typeof L.heatLayer === "function") {
+        heatLayer = L.heatLayer([], {
+          radius: 22,
+          blur: 15,
+          maxZoom: 20,
+          gradient: { 0.2: "#ef4444", 0.45: "#f59e0b", 0.7: "#06b6d4", 1.0: "#22c55e" },
+        }).addTo(map);
+      }
+
+      // 仅在非 iOS 或已授权状态下静默探测一次；iOS Safari 需用户点击「📍 定位」显式授权
+      const tryPassiveGeo = () => {
+        if (!navigator.geolocation || !window.isSecureContext) return;
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            state.userGeo = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+            state.myLocation = {
+              lat: pos.coords.latitude,
+              lon: pos.coords.longitude,
+              accuracy: pos.coords.accuracy,
+              sourceLabel: "浏览器定位",
+            };
+            renderMyLocationMarker();
+            if (!state.hasCentered && state.points.length === 0 && !savedLoc) {
+              const bm = document.getElementById("basemapSelect").value;
+              const center = isGcjBasemap(bm)
+                ? wgsToGcj(state.userGeo.lat, state.userGeo.lon)
+                : [state.userGeo.lat, state.userGeo.lon];
+              map.setView(center, 16);
+              state.centeredScope = "geo";
+            }
+          },
+          () => {},
+          { enableHighAccuracy: true, timeout: 4000, maximumAge: 300000 }
+        );
+      };
+      if (navigator.permissions && typeof navigator.permissions.query === "function") {
+        navigator.permissions.query({ name: "geolocation" }).then((perm) => {
+          if (perm.state === "granted" || !isIOS()) tryPassiveGeo();
+        }).catch(() => {
+          if (!isIOS()) tryPassiveGeo();
+        });
+      } else if (!isIOS()) {
+        tryPassiveGeo();
+      }
+
+      window.addEventListener("resize", scheduleMapResize);
+      window.addEventListener("orientationchange", scheduleMapResize);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener("resize", scheduleMapResize);
+      }
+    } else {
+      document.getElementById("map").style.display = "none";
+      document.getElementById("fallbackCanvas").style.display = "block";
+      window.addEventListener("resize", () => renderMap(true));
+    }
+
+    function stopPlayback() {
+      if (state.playTimer) {
+        clearInterval(state.playTimer);
+        state.playTimer = null;
+      }
+      state.playing = false;
+      const btn = document.getElementById("btnPlay");
+      if (btn) btn.innerText = "▶ 回放";
+    }
+
+    function buildFilterQuery() {
+      const dev = document.getElementById("deviceFilter").value;
+      const onlyFix = document.getElementById("chkOnlyFix").checked ? "1" : "0";
+      const filterDwell = document.getElementById("chkFilterDwell").checked ? "1" : "0";
+      const maxHdop = document.getElementById("hdopSelect").value;
+      return `dev=${encodeURIComponent(dev)}&only_fix=${onlyFix}&filter_dwell=${filterDwell}&max_hdop=${encodeURIComponent(maxHdop)}`;
+    }
+
+    function drawSparkline() {
+      const cvs = document.getElementById("sparkCanvas");
+      if (!cvs) return;
+      const ctx = cvs.getContext("2d");
+      const w = cvs.width, h = cvs.height;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, w, h);
+
+      // -105 dBm 弱信号警戒虚线
+      const mapY = (rsrp) => {
+        const clamped = Math.max(-125, Math.min(-60, rsrp));
+        return h - 8 - ((clamped + 125) / 65) * (h - 16);
+      };
+      const alertY = mapY(-105);
+      ctx.strokeStyle = "rgba(239,68,68,0.45)";
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(0, alertY);
+      ctx.lineTo(w, alertY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const samples = state.recent.filter(s => s.rsrp != null);
+      if (!samples.length) {
+        ctx.fillStyle = "#64748b";
+        ctx.font = "11px sans-serif";
+        ctx.fillText("等待实时射频样本 (-125 ~ -60 dBm)", 10, h / 2 + 4);
+        return;
+      }
+
+      const n = samples.length;
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      samples.forEach((s, idx) => {
+        const x = n === 1 ? w / 2 : 8 + (idx / (n - 1)) * (w - 16);
+        const y = mapY(s.rsrp);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      samples.forEach((s, idx) => {
+        const x = n === 1 ? w / 2 : 8 + (idx / (n - 1)) * (w - 16);
+        const y = mapY(s.rsrp);
+        ctx.fillStyle = rsrpColor(s.rsrp);
+        ctx.beginPath();
+        ctx.arc(x, y, idx === n - 1 ? 3.5 : 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "10px monospace";
+      ctx.fillText("-105dBm告警线", 6, Math.max(10, alertY - 3));
+    }
+
+    function renderRecentList() {
+      const el = document.getElementById("recentList");
+      if (!state.recent.length) {
+        el.innerHTML = `<div style="color:var(--muted);">暂无采样帧</div>`;
+        drawSparkline();
+        return;
+      }
+      const latestFive = state.recent.slice(-5).reverse();
+      el.innerHTML = latestFive.map(s => {
+        const t = escapeHtml(formatShortTime(s.ts, s.utc));
+        const rsrpTxt = s.rsrp != null ? `${s.rsrp}dBm` : "--";
+        const sinrTxt = s.sinr != null ? `${s.sinr}dB` : "--";
+        const cellTxt = s.cell_id ? escapeHtml(s.cell_id) : "--";
+        const fixTxt = escapeHtml(s.fix || "NONE");
+        return `<div class="recent-row">
+          <span>#${escapeHtml(s.seq)} ${t}</span>
+          <span style="color:${rsrpColor(s.rsrp)};font-weight:600;">${escapeHtml(rsrpTxt)}</span>
+          <span>${escapeHtml(sinrTxt)}</span>
+          <span>${cellTxt}</span>
+          <span>${fixTxt}</span>
+        </div>`;
+      }).join("");
+      drawSparkline();
+    }
+
+    function renderSubnets() {
+      const el = document.getElementById("subnetList");
+      const badge = document.getElementById("subnetCountBadge");
+      const urls = state.accessUrls || [];
+      badge.innerText = String(urls.length);
+      if (!urls.length) {
+        el.innerHTML = `<div style="color:var(--muted);">当前页面地址: ${escapeHtml(window.location.origin)}</div>`;
+        return;
+      }
+      el.innerHTML = urls.map(item => `
+        <div class="subnet-item">
+          <span style="color:var(--muted);">${escapeHtml(item.iface)} (${escapeHtml(item.cidr)})</span>
+          <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener">${escapeHtml(item.url)}</a>
+        </div>
+      `).join("");
+    }
+
+    function updateMapOverlay(visibleCoordCount) {
+      const box = document.getElementById("mapOverlay");
+      if (!box) return;
+      if (visibleCoordCount > 0) {
+        box.style.display = "none";
+        return;
+      }
+
+      const total = state.stats ? state.stats.total_points : state.recent.length;
+      const fixed = state.stats ? state.stats.fixed_points : 0;
+      const hdopVal = Number(document.getElementById("hdopSelect").value || 0);
+      const filterDwell = document.getElementById("chkFilterDwell").checked;
+
+      box.className = "map-overlay";
+      if (fixed > 0 && (hdopVal > 0 || filterDwell)) {
+        box.className = "map-overlay warn";
+        box.innerHTML = `<span>数据库已有 <b>${fixed}</b> 个已定位点，但被当前「HDOP 上限 / 过滤停留点」条件过滤。</span>
+          <button id="btnOverlayRelax" class="secondary">一键放宽显示</button>`;
+        box.style.display = "flex";
+        document.getElementById("btnOverlayRelax").addEventListener("click", () => {
+          document.getElementById("hdopSelect").value = "0";
+          document.getElementById("chkFilterDwell").checked = false;
+          state.hasCentered = false;
+          state.centeredScope = null;
+          refreshFromBackend();
+        });
+      } else if (total > 0 && fixed === 0) {
+        box.innerHTML = `<span>已实时收到 <b>${total}</b> 条设备射频采样（当前室内 <b>fix=NONE</b> 无卫星坐标），可先看左侧实时 RSRP 曲线；将 GNSS 天线移至窗外/户外获取 2D/3D 定位后，地图将自动聚焦至您所在位置。</span>`;
+        box.style.display = "flex";
+      } else {
+        box.innerHTML = `<span>暂无定位轨迹点。请连接开发板采集，或点击左侧「▶ 生成演示路测」体验完整热力图与补传效果。</span>`;
+        box.style.display = "flex";
+      }
+    }
+
+    function drawFallbackCanvas(pts) {
+      const cvs = document.getElementById("fallbackCanvas");
+      const rect = cvs.parentElement.getBoundingClientRect();
+      cvs.width = Math.max(300, rect.width);
+      cvs.height = Math.max(240, rect.height - 46);
+      const ctx = cvs.getContext("2d");
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, cvs.width, cvs.height);
+
+      ctx.strokeStyle = "#1e293b";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < cvs.width; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, cvs.height); ctx.stroke(); }
+      for (let y = 0; y < cvs.height; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(cvs.width, y); ctx.stroke(); }
+
+      const valid = pts.filter(p => p.lat != null && p.lon != null);
+      updateMapOverlay(valid.length);
+      if (!valid.length) return;
+
+      const lats = valid.map(p => p.lat), lons = valid.map(p => p.lon);
+      const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+      const minLon = Math.min(...lons), maxLon = Math.max(...lons);
+      const pad = 40;
+      const toXY = (lat, lon) => {
+        const rx = maxLon > minLon ? (lon - minLon) / (maxLon - minLon) : 0.5;
+        const ry = maxLat > minLat ? (lat - minLat) / (maxLat - minLat) : 0.5;
+        return [pad + rx * (cvs.width - pad * 2), cvs.height - pad - ry * (cvs.height - pad * 2)];
+      };
+      ctx.strokeStyle = "#475569";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      valid.forEach((p, idx) => {
+        const [x, y] = toXY(p.lat, p.lon);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      valid.forEach(p => {
+        const [x, y] = toXY(p.lat, p.lon);
+        ctx.beginPath();
+        ctx.arc(x, y, p.backfill ? 6 : 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = pointDisplayColor(p);
+        ctx.fill();
+        if (p.backfill) {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        }
+      });
+    }
+
+    function computeMapSignature(visiblePts) {
+      const first = visiblePts[0];
+      const last = visiblePts[visiblePts.length - 1];
+      return [
+        visiblePts.length,
+        first ? `${first.id || first.seq}:${first.ts}` : "",
+        last ? `${last.id || last.seq}:${last.ts}` : "",
+        state.grid.length,
+        document.getElementById("basemapSelect").value,
+        document.getElementById("colorBySelect").value,
+        document.getElementById("chkHeat").checked ? 1 : 0,
+        document.getElementById("chkGrid").checked ? 1 : 0,
+        document.getElementById("chkDots").checked ? 1 : 0,
+        state.replayIndex ?? "live",
+        document.getElementById("deviceFilter").value,
+      ].join("|");
+    }
+
+    function renderMap(force = false) {
+      const limitIdx = state.replayIndex !== null ? Math.min(state.replayIndex, state.points.length) : state.points.length;
+      const visiblePts = state.points.slice(0, limitIdx);
+
+      // 更新回放条
+      const slider = document.getElementById("replaySlider");
+      slider.max = String(state.points.length);
+      slider.value = String(limitIdx);
+      document.getElementById("replayLabel").innerText =
+        state.replayIndex === null
+          ? `全部实时 (${visiblePts.length}/${state.points.length})`
+          : `回放进度 (${limitIdx}/${state.points.length})`;
+
+      if (!state.leafletReady) {
+        drawFallbackCanvas(visiblePts);
+        return;
+      }
+
+      const sig = computeMapSignature(visiblePts);
+      if (!force && sig === state.lastMapSignature) {
+        updateMapOverlay(visiblePts.filter(p => p.lat != null && p.lon != null).length);
+        return;
+      }
+      if (!force && state.popupOpen) {
+        state.deferredRender = true;
+        return;
+      }
+      state.lastMapSignature = sig;
+
+      const showHeat = document.getElementById("chkHeat").checked;
+      const showGrid = document.getElementById("chkGrid").checked;
+      const showDots = document.getElementById("chkDots").checked;
+
+      const coords = [];
+      const realCoords = [];
+      const byDevCoords = new Map();
+      const heatData = [];
+      dotLayer.clearLayers();
+      gridLayer.clearLayers();
+      trackLayer.clearLayers();
+
+      visiblePts.forEach(p => {
+        const [lat, lon] = getCoordPair(p);
+        if (lat == null || lon == null || !Number.isFinite(lat) || !Number.isFinite(lon)) return;
+        coords.push([lat, lon]);
+        const devKey = String(p.dev || "unknown");
+        if (!devKey.startsWith("sim_")) {
+          realCoords.push([lat, lon]);
+        }
+        if (!byDevCoords.has(devKey)) byDevCoords.set(devKey, []);
+        byDevCoords.get(devKey).push([lat, lon]);
+        heatData.push([lat, lon, rsrpToIntensity(p.rsrp)]);
+
+        if (showDots) {
+          const color = pointDisplayColor(p);
+          const marker = L.circleMarker([lat, lon], {
+            radius: p.backfill ? 6.5 : 5,
+            fillColor: color,
+            color: p.backfill ? "#ffffff" : "#0f172a",
+            weight: p.backfill ? 2.2 : 1,
+            fillOpacity: 0.9,
+          });
+          const localTime = escapeHtml(formatLocalTime(p.ts, p.utc));
+          marker.bindPopup(`
+            <div style="font-size:12px;line-height:1.55;">
+              <b>${escapeHtml(p.dev)}</b> #${escapeHtml(p.seq)} ${p.backfill ? '<span style="color:#a855f7">[断网补传]</span>' : ''}<br/>
+              时间: ${localTime}<br/>
+              坐标: ${Number(p.lat).toFixed(6)}, ${Number(p.lon).toFixed(6)}<br/>
+              RSRP: <b>${escapeHtml(p.rsrp ?? '--')} dBm</b> (${escapeHtml(p.grade || '--')}) | RSRQ: ${escapeHtml(p.rsrq ?? '--')} dB<br/>
+              SINR: ${escapeHtml(p.sinr ?? '--')} dB | CSQ估算: ${escapeHtml(p.csq ?? '--')}<br/>
+              小区: <b>${escapeHtml(p.cell_id || '--')}</b> | Band: ${escapeHtml(p.band ?? '--')} | PCI: ${escapeHtml(p.pci ?? '--')}<br/>
+              GNSS: ${escapeHtml(p.fix)} | 卫星: ${escapeHtml(p.sat ?? 0)} | HDOP: ${escapeHtml(p.hdop ?? '--')}<br/>
+              速度: ${escapeHtml(p.spd ?? 0)} km/h | 运动: ${p.motion ? '行驶' : '静止'}<br/>
+              环境: ${escapeHtml(p.temp ?? '--')}°C / ${escapeHtml(p.humi ?? '--')}% / ${escapeHtml(p.lux_v ?? '--')}V
+            </div>
+          `);
+          marker.addTo(dotLayer);
+        }
+      });
+
+      // 按设备分别绘制轨迹折线，杜绝跨设备/跨城市蜘蛛网连线
+      byDevCoords.forEach((devPts, devKey) => {
+        if (devPts.length < 2) return;
+        const isSim = devKey.startsWith("sim_");
+        L.polyline(devPts, {
+          color: isSim ? "#94a3b8" : "#38bdf8",
+          weight: isSim ? 2 : 2.5,
+          opacity: isSim ? 0.65 : 0.85,
+          dashArray: isSim ? "5, 5" : null,
+        }).addTo(trackLayer);
+      });
+
+      if (heatLayer) {
+        const size = map.getSize();
+        if (showHeat && size.x > 0 && size.y > 0) {
+          if (!map.hasLayer(heatLayer)) heatLayer.addTo(map);
+          heatLayer.setLatLngs(heatData);
+        } else if (map.hasLayer(heatLayer)) {
+          map.removeLayer(heatLayer);
+        }
+      }
+
+      if (showGrid && state.replayIndex === null) {
+        state.grid.forEach(cell => {
+          const color = pointDisplayColor(cell);
+          const rect = L.rectangle(cell.bounds, {
+            color: color,
+            weight: 1,
+            fillColor: color,
+            fillOpacity: 0.28,
+          });
+          rect.bindPopup(`
+            <div style="font-size:12px;line-height:1.55;">
+              <b>栅格 (${escapeHtml(cell.gx)}, ${escapeHtml(cell.gy)})</b><br/>
+              主服务小区: <b>${escapeHtml(cell.dominant_cell_id || '--')}</b><br/>
+              样本数: ${escapeHtml(cell.count)} (补传 ${escapeHtml(cell.backfill_count)})<br/>
+              平均 RSRP: <b>${escapeHtml(cell.avg_rsrp)} dBm</b> (${escapeHtml(cell.grade)})<br/>
+              区间: ${escapeHtml(cell.min_rsrp)} ~ ${escapeHtml(cell.max_rsrp)} dBm<br/>
+              平均 SINR: ${escapeHtml(cell.avg_sinr ?? '--')} dB | CSQ: ${escapeHtml(cell.avg_csq ?? '--')}
+            </div>
+          `);
+          rect.addTo(gridLayer);
+        });
+      }
+
+      updateMapOverlay(coords.length);
+
+      const selectedDev = document.getElementById("deviceFilter").value;
+      const focusCoords = (!selectedDev && realCoords.length > 0) ? realCoords : coords;
+      const needRealFocus = !selectedDev && realCoords.length > 0 && state.centeredScope !== "real" && state.centeredScope !== "my_loc";
+      if ((needRealFocus || (!state.hasCentered && focusCoords.length > 0)) && focusCoords.length > 0) {
+        state.hasCentered = true;
+        state.centeredScope = selectedDev ? "filtered" : (realCoords.length > 0 ? "real" : "sim");
+        if (focusCoords.length === 1) {
+          map.setView(focusCoords[0], 18);
+        } else {
+          map.fitBounds(L.latLngBounds(focusCoords), { padding: [30, 30], maxZoom: 18 });
+        }
+      }
+    }
+
+    function updateKPIs() {
+      const selectedDev = document.getElementById("deviceFilter").value;
+      const latestList = (state.stats && state.stats.latest) ? state.stats.latest : [];
+      let latest = null;
+      if (selectedDev) {
+        latest = latestList.find(x => x.dev === selectedDev) || null;
+      } else if (latestList.length) {
+        const reals = latestList.filter(x => !String(x.dev || "").startsWith("sim_"));
+        const pool = reals.length ? reals : latestList;
+        latest = pool.slice().sort((a, b) => (b.recv_ts || b.id || 0) - (a.recv_ts || a.id || 0))[0];
+      } else if (state.recent.length) {
+        latest = state.recent[state.recent.length - 1];
+      } else if (state.points.length) {
+        latest = state.points[state.points.length - 1];
+      }
+
+      const total = state.stats ? state.stats.total_points : state.points.length;
+      const backfill = state.stats ? state.stats.backfill_points : state.points.filter(p => p.backfill).length;
+      document.getElementById("kpiTotal").innerText = String(total);
+
+      const freshEl = document.getElementById("freshnessTag");
+      const mkRsrp = document.getElementById("mkRsrp");
+      const mkSinr = document.getElementById("mkSinr");
+      const mkFix = document.getElementById("mkFix");
+      if (!latest) {
+        freshEl.innerText = "等待数据";
+        document.getElementById("kpiRsrp").innerText = "-- dBm";
+        document.getElementById("kpiRsrp").style.color = "";
+        document.getElementById("kpiCsq").innerText = "CSQ: -- | 等级: --";
+        document.getElementById("kpiSinr").innerText = "-- dB";
+        document.getElementById("kpiCell").innerText = "小区: -- | 运动: --";
+        document.getElementById("kpiGnss").innerText = "--";
+        document.getElementById("kpiSat").innerText = "卫星: -- | HDOP: --";
+        document.getElementById("kpiBackfill").innerText = `补传: ${backfill} | 环境: --`;
+        if (mkRsrp) { mkRsrp.innerText = "--"; mkRsrp.style.color = ""; }
+        if (mkSinr) mkSinr.innerText = "--";
+        if (mkFix) mkFix.innerText = "--";
+        return;
+      }
+
+      const lastEpoch = latest.recv_ts || latest.ts;
+      if (lastEpoch) {
+        const ageS = Math.max(0, Math.floor(Date.now() / 1000) - Number(lastEpoch));
+        freshEl.innerText = ageS < 60 ? `${latest.dev} · ${ageS}s 前` : `${latest.dev} · ${formatShortTime(lastEpoch, latest.utc)}`;
+      } else {
+        freshEl.innerText = String(latest.dev || "--");
+      }
+
+      const rsrpEl = document.getElementById("kpiRsrp");
+      rsrpEl.innerText = `${latest.rsrp ?? "--"} dBm`;
+      rsrpEl.style.color = rsrpColor(latest.rsrp);
+      document.getElementById("kpiCsq").innerText = `CSQ: ${latest.csq ?? "--"} | ${latest.grade || "--"}`;
+      document.getElementById("kpiSinr").innerText = `${latest.sinr ?? "--"} dB`;
+      const cellTxt = latest.cell_id ? `${latest.cell_id}(B${latest.band ?? '?'})` : "--";
+      document.getElementById("kpiCell").innerText = `小区: ${cellTxt} | ${latest.motion ? "行驶" : "静止"}`;
+      document.getElementById("kpiGnss").innerText = latest.fix || "NONE";
+      document.getElementById("kpiSat").innerText = `卫星: ${latest.sat ?? 0} | HDOP: ${latest.hdop ?? "--"}`;
+      document.getElementById("kpiBackfill").innerText = `补传: ${backfill} | ${latest.temp ?? "--"}°C ${latest.humi ?? "--"}%`;
+      if (mkRsrp) {
+        mkRsrp.innerText = `${latest.rsrp ?? "--"} dBm`;
+        mkRsrp.style.color = rsrpColor(latest.rsrp);
+      }
+      if (mkSinr) mkSinr.innerText = `${latest.sinr ?? "--"} dB`;
+      if (mkFix) mkFix.innerText = `${latest.fix || "NONE"}(${latest.sat ?? 0})`;
+    }
+
+    function renderAlerts() {
+      const el = document.getElementById("alertsList");
+      document.getElementById("alertCountBadge").innerText = String(state.alerts.length);
+      if (!state.alerts.length) {
+        el.innerHTML = `<div style="color:var(--muted);">暂无弱信号告警（连续3点 RSRP &lt; -105 dBm 触发）</div>`;
+        return;
+      }
+      el.innerHTML = state.alerts.slice(0, 20).map(a => `
+        <div class="alert-item">
+          <div><b>${escapeHtml(a.dev)}</b> · RSRP ${escapeHtml(a.rsrp)} dBm · ${escapeHtml(formatShortTime(a.ts, null))}</div>
+          <div style="color:var(--muted);">${escapeHtml(a.msg)}</div>
+        </div>
+      `).join("");
+    }
+
+    function syncDeviceSelect(devs) {
+      const sel = document.getElementById("deviceFilter");
+      const cur = sel.value;
+      const existing = Array.from(sel.options).map(o => o.value);
+      const target = ["", ...devs];
+      if (existing.length === target.length && existing.every((v, i) => v === target[i])) {
+        return;
+      }
+      sel.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "全部设备";
+      sel.appendChild(allOpt);
+      devs.forEach(d => {
+        const opt = document.createElement("option");
+        opt.value = d;
+        opt.textContent = d;
+        sel.appendChild(opt);
+      });
+      if (target.includes(cur)) {
+        sel.value = cur;
+      }
+    }
+
+    async function refreshFromBackend(forceRender = false) {
+      if (state.source !== "backend") return;
+      const reqId = ++state.fetchSeq;
+      if (state.abortCtrl) {
+        try { state.abortCtrl.abort(); } catch (_) {}
+      }
+      const ctrl = new AbortController();
+      state.abortCtrl = ctrl;
+
+      const dev = document.getElementById("deviceFilter").value;
+      const cellM = document.getElementById("gridSizeSelect").value;
+      const coord = isGcjBasemap(document.getElementById("basemapSelect").value) ? "gcj02" : "wgs84";
+      const q = buildFilterQuery();
+
+      try {
+        const [hRes, pRes, gRes, aRes, rRes] = await Promise.all([
+          fetch(`/api/health?dev=${encodeURIComponent(dev)}`, { signal: ctrl.signal }),
+          fetch(`/api/points?${q}`, { signal: ctrl.signal }),
+          fetch(`/api/grid?${q}&cell_m=${encodeURIComponent(cellM)}&coord=${coord}`, { signal: ctrl.signal }),
+          fetch(`/api/alerts?dev=${encodeURIComponent(dev)}`, { signal: ctrl.signal }),
+          fetch(`/api/recent?dev=${encodeURIComponent(dev)}&limit=30`, { signal: ctrl.signal }),
+        ]);
+        if (!hRes.ok || !pRes.ok || !gRes.ok || !aRes.ok || !rRes.ok) {
+          throw new Error(`HTTP ${hRes.status}/${pRes.status}/${gRes.status}/${aRes.status}/${rRes.status}`);
+        }
+        const [health, pJson, gJson, aJson, rJson] = await Promise.all([
+          hRes.json(), pRes.json(), gRes.json(), aRes.json(), rRes.json(),
+        ]);
+        // 丢弃乱序返回的陈旧响应
+        if (reqId !== state.fetchSeq || state.source !== "backend") return;
+
+        state.stats = health.stats;
+        state.points = pJson.points || [];
+        state.grid = gJson.cells || [];
+        state.alerts = aJson.alerts || [];
+        state.recent = rJson.samples || [];
+        state.accessUrls = health.access_urls || [];
+
+        if (health.stats && health.stats.real_latest) {
+          saveRealLoc(health.stats.real_latest.lat, health.stats.real_latest.lon);
+        }
+
+        syncConnBadge(health.mqtt_connected ? "MQTT在线" : "服务在线", health.mqtt_connected ? "ok" : "warn");
+        document.getElementById("liveModeTag").innerText = health.mqtt_connected ? health.mqtt_topic : "本地/串口汇聚";
+
+        syncDeviceSelect((health.stats && health.stats.devices) || []);
+        updateKPIs();
+        renderRecentList();
+        renderAlerts();
+        renderSubnets();
+        renderMap(forceRender);
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+        if (reqId !== state.fetchSeq) return;
+        syncConnBadge("后端未连接", "err");
+      }
+    }
+
+    function computeGridClient(points, cellSizeM, useGcj) {
+      const valid = points.filter(p => p.lat != null && p.lon != null);
+      if (!valid.length) return [];
+      const sizeM = Math.max(5, Number(cellSizeM) || 80);
+      const latStep = sizeM / 111320.0;
+      const coords = valid.map(p => ({ p, c: useGcj ? getCoordPair(p) : [p.lat, p.lon] }))
+        .filter(x => x.c[0] != null && x.c[1] != null);
+      if (!coords.length) return [];
+      const meanLat = coords.reduce((acc, x) => acc + x.c[0], 0) / coords.length;
+      const cosLat = Math.max(0.2, Math.cos(meanLat * Math.PI / 180));
+      const lonStep = sizeM / (111320.0 * cosLat);
+      const buckets = new Map();
+      coords.forEach(({ p, c }) => {
+        const gy = Math.floor(c[0] / latStep);
+        const gx = Math.floor(c[1] / lonStep);
+        const k = `${gx},${gy}`;
+        if (!buckets.has(k)) buckets.set(k, { gx, gy, items: [] });
+        buckets.get(k).items.push(p);
+      });
+      const cells = [];
+      buckets.forEach(({ gx, gy, items }) => {
+        const rsrps = items.map(x => x.rsrp).filter(v => v != null);
+        const sinrs = items.map(x => x.sinr).filter(v => v != null);
+        const csqs = items.map(x => x.csq).filter(v => v != null && v !== 99);
+        const avgRsrp = rsrps.length ? Number((rsrps.reduce((a, b) => a + b, 0) / rsrps.length).toFixed(1)) : null;
+        const avgSinr = sinrs.length ? Number((sinrs.reduce((a, b) => a + b, 0) / sinrs.length).toFixed(1)) : null;
+        const avgCsq = csqs.length ? Number((csqs.reduce((a, b) => a + b, 0) / csqs.length).toFixed(1)) : null;
+        const cellCounts = {};
+        items.forEach(x => { if (x.cell_id) cellCounts[x.cell_id] = (cellCounts[x.cell_id] || 0) + 1; });
+        const domCell = Object.keys(cellCounts).sort((a, b) => cellCounts[b] - cellCounts[a])[0] || null;
+        cells.push({
+          gx,
+          gy,
+          bounds: [
+            [Number((gy * latStep).toFixed(6)), Number((gx * lonStep).toFixed(6))],
+            [Number(((gy + 1) * latStep).toFixed(6)), Number(((gx + 1) * lonStep).toFixed(6))],
+          ],
+          count: items.length,
+          backfill_count: items.filter(x => x.backfill).length,
+          avg_rsrp: avgRsrp,
+          min_rsrp: rsrps.length ? Math.min(...rsrps) : null,
+          max_rsrp: rsrps.length ? Math.max(...rsrps) : null,
+          avg_sinr: avgSinr,
+          avg_csq: avgCsq,
+          dominant_cell_id: domCell,
+          grade: avgRsrp == null ? "UNKNOWN" : (avgRsrp >= -85 ? "EXCELLENT" : avgRsrp >= -100 ? "GOOD" : avgRsrp >= -110 ? "FAIR" : "POOR"),
+        });
+      });
+      return cells;
+    }
+
+    function applyMqttClientFilters() {
+      if (state.source !== "mqtt") return;
+      const dev = document.getElementById("deviceFilter").value;
+      const onlyFix = document.getElementById("chkOnlyFix").checked;
+      const maxHdop = Number(document.getElementById("hdopSelect").value || 0);
+      const cellM = Number(document.getElementById("gridSizeSelect").value || 80);
+      const useGcj = isGcjBasemap(document.getElementById("basemapSelect").value);
+
+      const filtered = state.mqttAllPoints.filter(p => {
+        if (dev && String(p.dev || "") !== dev) return false;
+        if (onlyFix && (!p.fix || p.fix === "NONE" || p.lat == null || p.lon == null)) return false;
+        if (onlyFix && maxHdop > 0 && p.hdop != null && Number(p.hdop) > maxHdop) return false;
+        return true;
+      });
+      state.points = filtered;
+      state.grid = computeGridClient(filtered, cellM, useGcj);
+      const devs = Array.from(new Set(state.mqttAllPoints.map(p => String(p.dev || "unknown")))).sort();
+      syncDeviceSelect(devs);
+      const latestMap = new Map();
+      state.mqttAllPoints.forEach(p => latestMap.set(String(p.dev || "unknown"), p));
+      state.stats = {
+        total_points: dev ? state.mqttAllPoints.filter(p => String(p.dev || "") === dev).length : state.mqttAllPoints.length,
+        fixed_points: state.mqttAllPoints.filter(p => (!dev || String(p.dev || "") === dev) && p.fix && p.fix !== "NONE" && p.lat != null).length,
+        backfill_points: state.mqttAllPoints.filter(p => (!dev || String(p.dev || "") === dev) && p.backfill).length,
+        alert_count: state.alerts.length,
+        devices: devs,
+        latest: Array.from(latestMap.values()),
+        real_latest: state.mqttAllPoints.slice().reverse().find(p => !String(p.dev || "").startsWith("sim_") && p.lat != null) || null,
+      };
+    }
+
+    function triggerDownload(filename, content, mimeType) {
+      const blob = new Blob([content], { type: mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function exportCsvClient() {
+      const cols = ["dev", "seq", "ts", "utc", "lat", "lon", "gcj_lat", "gcj_lon", "alt", "spd", "hdop", "sat", "fix", "rsrp", "sinr", "csq", "cell_id", "band", "grade", "motion", "temp", "humi", "lux_v", "backfill", "alert"];
+      const lines = [cols.join(",")];
+      state.points.forEach(p => {
+        lines.push(cols.map(k => {
+          const v = p[k];
+          if (v === null || v === undefined) return "";
+          const s = String(v);
+          return (s.includes(",") || s.includes('"') || s.includes("\n")) ? `"${s.replace(/"/g, '""')}"` : s;
+        }).join(","));
+      });
+      triggerDownload("cell_probe_drive_test.csv", "\uFEFF" + lines.join("\n"), "text/csv;charset=utf-8");
+    }
+
+    function exportGeoJsonClient() {
+      const useGcj = isGcjBasemap(document.getElementById("basemapSelect").value);
+      const features = [];
+      state.points.forEach(p => {
+        const pair = useGcj ? getCoordPair(p) : [p.lat, p.lon];
+        if (pair[0] == null || pair[1] == null) return;
+        features.push({
+          type: "Feature",
+          geometry: { type: "Point", coordinates: [pair[1], pair[0]] },
+          properties: {
+            dev: p.dev, seq: p.seq, ts: p.ts, utc: p.utc,
+            rsrp: p.rsrp, sinr: p.sinr, csq: p.csq, cell_id: p.cell_id, band: p.band,
+            grade: p.grade, fix: p.fix, sat: p.sat, hdop: p.hdop, backfill: !!p.backfill, alert: !!p.alert,
+          },
+        });
+      });
+      triggerDownload("cell_probe_drive_test.geojson", JSON.stringify({ type: "FeatureCollection", features }, null, 2), "application/geo+json;charset=utf-8");
+    }
+
+    function sendBoardCommand(cmdObj) {
+      const statusEl = document.getElementById("boardEdgeStatus");
+      if (!state.mqttClient || !state.mqttClient.connected) {
+        statusEl.innerText = "请先连接 MQTT WebSocket 后再向板子发指令";
+        return;
+      }
+      const targetDev = (document.getElementById("cmdDevInput").value || "probe_01").trim();
+      const topic = `uniknect/cell_probe/${targetDev}/cmd`;
+      state.mqttClient.publish(topic, JSON.stringify(cmdObj));
+      statusEl.innerText = `已向 ${targetDev} 下发指令: ${cmdObj.cmd} ...`;
+    }
+
+    function connectDirectMqtt() {
+      stopPlayback();
+      if (state.mqttClient) {
+        try { state.mqttClient.end(true); } catch (_) {}
+        state.mqttClient = null;
+      }
+      if (typeof window.mqtt === "undefined") {
+        syncConnBadge("MQTT.js未加载", "err");
+        return;
+      }
+      const url = document.getElementById("mqttWsInput").value.trim();
+      if (!url) return;
+      syncConnBadge("WS连接中...", "warn");
+
+      const client = window.mqtt.connect(url, { connectTimeout: 8000, reconnectPeriod: 4000 });
+      state.mqttClient = client;
+      const streaksByDev = new Map();
+
+      client.on("connect", () => {
+        syncConnBadge("WS直连在线", "ok");
+        document.getElementById("liveModeTag").innerText = "手机/浏览器直连 4G 探针";
+        client.subscribe("uniknect/cell_probe/+/telemetry");
+        client.subscribe("uniknect/cell_probe/+/status");
+        sendBoardCommand({ cmd: "status" });
+      });
+
+      client.on("reconnect", () => {
+        syncConnBadge("WS重连中...", "warn");
+      });
+
+      client.on("offline", () => {
+        syncConnBadge("WS已离线", "warn");
+      });
+
+      client.on("error", (err) => {
+        syncConnBadge("WS连接失败", "err");
+        document.getElementById("liveModeTag").innerText = (err && err.message) ? err.message.slice(0, 28) : "端口可能被封锁";
+      });
+
+      client.on("message", (topic, message) => {
+        try {
+          const p = JSON.parse(message.toString());
+          if (!p || typeof p !== "object") return;
+
+          if (topic.endsWith("/status")) {
+            const st = document.getElementById("boardEdgeStatus");
+            const kb = ((p.trip_bytes || 0) / 1024).toFixed(1);
+            const km = ((p.dist_m || 0) / 1000).toFixed(2);
+            st.innerText = `板载[${p.media || '--'}] 行程:${kb}KB | 点数:${p.trip_total ?? 0}(FIX ${p.trip_fixed ?? 0}) | 里程:${km}km | 均RSRP:${p.rsrp_avg ?? '--'} | 事件:${p.event || 'ok'}`;
+            return;
+          }
+
+          const devName = String(p.dev || "unknown");
+          const dedupKey = `${devName}:${p.seq ?? ''}:${p.ts ?? ''}`;
+          if (state.mqttSeenKeys.has(dedupKey)) return;
+          state.mqttSeenKeys.add(dedupKey);
+          if (state.mqttSeenKeys.size > MAX_MQTT_POINTS * 2) state.mqttSeenKeys.clear();
+
+          if (p.sinr == null && p.sinr_raw != null && p.sinr_raw !== 255) {
+            p.sinr = Number((p.sinr_raw / 2 - 23.5).toFixed(1));
+          }
+          if (p.csq == null && p.rsrp != null) {
+            p.csq = Math.max(0, Math.min(31, Math.round((p.rsrp + 123) / 2)));
+          }
+          p.grade = p.rsrp >= -85 ? "EXCELLENT" : p.rsrp >= -100 ? "GOOD" : p.rsrp >= -110 ? "FAIR" : "POOR";
+          if (!p.recv_ts) p.recv_ts = Math.floor(Date.now() / 1000);
+
+          if (!p.history) {
+            let streak = streaksByDev.get(devName) || 0;
+            if (p.rsrp != null && p.rsrp < -105) {
+              streak += 1;
+              if (streak === 3) {
+                state.alerts.unshift({ dev: devName, rsrp: p.rsrp, ts: p.ts || p.recv_ts, msg: `连续3点弱覆盖: ${p.rsrp} dBm` });
+                if (state.alerts.length > 100) state.alerts.length = 100;
+              }
+            } else {
+              streak = 0;
+            }
+            streaksByDev.set(devName, streak);
+          } else if (p.alert) {
+            state.alerts.unshift({ dev: devName, rsrp: p.rsrp, ts: p.ts || p.recv_ts, msg: `历史弱覆盖点: ${p.rsrp} dBm` });
+            if (state.alerts.length > 100) state.alerts.length = 100;
+          }
+
+          state.mqttAllPoints.push(p);
+          if (state.mqttAllPoints.length > MAX_MQTT_POINTS) state.mqttAllPoints.shift();
+          state.recent = state.mqttAllPoints.slice(-30);
+          if (!devName.startsWith("sim_") && p.lat != null && p.lon != null) {
+            saveRealLoc(Number(p.lat), Number(p.lon));
+          }
+          applyMqttClientFilters();
+          updateKPIs();
+          renderRecentList();
+          renderAlerts();
+          renderMap(true);
+        } catch (_) {}
+      });
+    }
+
+    async function withButtonLock(btnId, fn) {
+      const btn = document.getElementById(btnId);
+      if (btn) btn.disabled = true;
+      try {
+        await fn();
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function switchDataSource(mode) {
+      stopPlayback();
+      state.source = mode;
+      document.getElementById("dataSourceSelect").value = mode;
+      document.getElementById("mqttUrlRow").style.display = mode === "mqtt" ? "flex" : "none";
+      document.getElementById("mqttCmdPanel").style.display = mode === "mqtt" ? "flex" : "none";
+      if (mode === "mqtt") {
+        if (state.abortCtrl) { try { state.abortCtrl.abort(); } catch (_) {} }
+        state.points = [];
+        state.mqttAllPoints = [];
+        state.mqttSeenKeys.clear();
+        state.grid = [];
+        state.recent = [];
+        state.stats = null;
+        state.hasCentered = false;
+        state.centeredScope = null;
+        connectDirectMqtt();
+      } else {
+        if (state.mqttClient) {
+          try { state.mqttClient.end(true); } catch (_) {}
+          state.mqttClient = null;
+        }
+        state.hasCentered = false;
+        state.centeredScope = null;
+        refreshFromBackend(true);
+      }
+    }
+
+    // 事件绑定
+    document.getElementById("dataSourceSelect").addEventListener("change", (e) => {
+      switchDataSource(e.target.value);
+    });
+
+    document.getElementById("btnMqttConnect").addEventListener("click", () => {
+      if (state.source === "mqtt") connectDirectMqtt();
+    });
+    document.getElementById("btnCmdSync").addEventListener("click", () => sendBoardCommand({ cmd: "sync_trip", max_items: 500 }));
+    document.getElementById("btnCmdStatus").addEventListener("click", () => sendBoardCommand({ cmd: "status" }));
+    document.getElementById("btnCmdSample").addEventListener("click", () => sendBoardCommand({ cmd: "sample_now" }));
+    document.getElementById("btnCmdClearTrip").addEventListener("click", () => {
+      if (window.confirm("确认清空开发板 SD/UFS 中保存的 trip_log.jsonl 行程记录？")) {
+        sendBoardCommand({ cmd: "clear_trip" });
+      }
+    });
+
+    document.getElementById("btnToggleDrawer").addEventListener("click", () => {
+      toggleDrawer();
+    });
+    document.getElementById("btnDrawerClose").addEventListener("click", () => {
+      setDrawerOpen(false);
+    });
+    document.getElementById("drawerHandle").addEventListener("click", () => {
+      setDrawerOpen(false);
+    });
+    document.getElementById("drawerBackdrop").addEventListener("click", () => {
+      setDrawerOpen(false);
+    });
+    document.getElementById("mobileKpiBar").addEventListener("click", () => {
+      setDrawerOpen(true);
+    });
+
+    document.getElementById("btnLocateMe").addEventListener("click", () => {
+      locateMeInteractive();
+    });
+    document.getElementById("btnFollowMe").addEventListener("click", () => {
+      toggleFollowMe();
+    });
+    window.addEventListener("pagehide", () => stopFollowMe(true));
+
+    // 自动匹配默认 MQTT WebSocket 安全协议
+    (function initDefaultMqttWs() {
+      const inp = document.getElementById("mqttWsInput");
+      if (!inp) return;
+      if (window.location.protocol === "https:") {
+        inp.value = `wss://${window.location.host}/mqtt`;
+      } else if (CLOUD_HTTPS_ORIGIN) {
+        inp.value = `${CLOUD_HTTPS_ORIGIN.replace(/\/$/, "").replace(/^https:\/\//, "wss://")}/mqtt`;
+      } else {
+        inp.value = DEFAULT_MQTT_WS_URL;
+      }
+    })();
+
+    document.getElementById("basemapSelect").addEventListener("change", () => {
+      if (state.leafletReady) {
+        const bm = document.getElementById("basemapSelect").value;
+        setBasemapLayers(bm);
+        renderMyLocationMarker();
+        updateMapHud();
+      }
+      if (state.source === "backend") {
+        refreshFromBackend(true);
+      } else {
+        applyMqttClientFilters();
+        renderMap(true);
+      }
+    });
+
+    ["deviceFilter", "hdopSelect"].forEach(id => {
+      document.getElementById(id).addEventListener("change", () => {
+        stopPlayback();
+        state.replayIndex = null;
+        state.hasCentered = false;
+        state.centeredScope = null;
+        if (state.source === "backend") refreshFromBackend(true);
+        else { applyMqttClientFilters(); updateKPIs(); renderMap(true); }
+      });
+    });
+
+    ["gridSizeSelect", "chkOnlyFix", "chkFilterDwell"].forEach(id => {
+      document.getElementById(id).addEventListener("change", () => {
+        stopPlayback();
+        state.replayIndex = null;
+        if (state.source === "backend") refreshFromBackend(true);
+        else { applyMqttClientFilters(); updateKPIs(); renderMap(true); }
+      });
+    });
+
+    ["chkHeat", "chkGrid", "chkDots", "colorBySelect"].forEach(id => {
+      document.getElementById(id).addEventListener("change", () => renderMap(true));
+    });
+
+    document.getElementById("btnSimulate").addEventListener("click", () => withButtonLock("btnSimulate", async () => {
+      stopPlayback();
+      state.hasCentered = false;
+      state.centeredScope = null;
+      state.replayIndex = null;
+      const payload = { dev: "sim_probe_01" };
+      const realLatest = (state.stats && state.stats.real_latest) || loadSavedRealLoc();
+      if (realLatest && realLatest.lat != null && realLatest.lon != null) {
+        payload.lat = realLatest.lat;
+        payload.lon = realLatest.lon;
+      } else if (state.userGeo) {
+        payload.lat = state.userGeo.lat;
+        payload.lon = state.userGeo.lon;
+      } else if (state.leafletReady && map.getZoom() >= 11) {
+        const c = map.getCenter();
+        payload.lat = Number(c.lat.toFixed(6));
+        payload.lon = Number(c.lng.toFixed(6));
+      }
+      const res = await fetch("/api/simulate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`Simulate failed: HTTP ${res.status}`);
+      await refreshFromBackend(true);
+      if (isCompactViewport()) setDrawerOpen(false);
+    }));
+
+    document.getElementById("btnClearSim").addEventListener("click", () => withButtonLock("btnClearSim", async () => {
+      stopPlayback();
+      state.hasCentered = false;
+      state.centeredScope = null;
+      state.replayIndex = null;
+      if (state.source === "backend") {
+        await fetch("/api/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dev: "sim_probe_01" }),
+        });
+        await refreshFromBackend(true);
+      } else {
+        state.points = state.points.filter(p => !String(p.dev || "").startsWith("sim_"));
+        renderMap(true);
+      }
+    }));
+
+    document.getElementById("btnClear").addEventListener("click", () => withButtonLock("btnClear", async () => {
+      if (!window.confirm("确认清空全部历史路测点位与弱信号告警？（此操作不可撤销）")) return;
+      stopPlayback();
+      state.hasCentered = false;
+      state.centeredScope = null;
+      state.replayIndex = null;
+      if (state.source === "backend") {
+        await fetch("/api/clear", { method: "POST" });
+        await refreshFromBackend(true);
+      } else {
+        state.points = [];
+        state.mqttAllPoints = [];
+        state.mqttSeenKeys.clear();
+        state.grid = [];
+        state.recent = [];
+        state.alerts = [];
+        applyMqttClientFilters();
+        updateKPIs();
+        renderRecentList();
+        renderAlerts();
+        renderMap(true);
+      }
+    }));
+
+    document.getElementById("btnFit").addEventListener("click", () => {
+      if (!state.leafletReady) return;
+      const selectedDev = document.getElementById("deviceFilter").value;
+      const realPts = state.points.filter(p => !String(p.dev || "").startsWith("sim_"));
+      const targetPts = (!selectedDev && realPts.length) ? realPts : state.points;
+      const coords = targetPts.map(getCoordPair).filter(c => c[0] != null && c[1] != null);
+      if (coords.length === 1) {
+        map.setView(coords[0], 15);
+      } else if (coords.length > 1) {
+        map.fitBounds(L.latLngBounds(coords), { padding: [30, 30], maxZoom: 16 });
+      } else {
+        const fallbackLoc = loadSavedRealLoc() || state.userGeo;
+        if (fallbackLoc) {
+          const bm = document.getElementById("basemapSelect").value;
+          map.setView(isGcjBasemap(bm) ? wgsToGcj(fallbackLoc.lat, fallbackLoc.lon) : [fallbackLoc.lat, fallbackLoc.lon], 13);
+        }
+      }
+      if (isCompactViewport()) setDrawerOpen(false);
+    });
+
+    document.getElementById("btnExportCsv").addEventListener("click", () => {
+      if (state.source === "mqtt") {
+        exportCsvClient();
+      } else {
+        window.open(`/api/export.csv?${buildFilterQuery()}`, "_blank");
+      }
+    });
+
+    document.getElementById("btnExportGeo").addEventListener("click", () => {
+      if (state.source === "mqtt") {
+        exportGeoJsonClient();
+      } else {
+        const coord = isGcjBasemap(document.getElementById("basemapSelect").value) ? "gcj02" : "wgs84";
+        window.open(`/api/export.geojson?${buildFilterQuery()}&coord=${coord}`, "_blank");
+      }
+    });
+
+    // 历史回放滑块
+    document.getElementById("replaySlider").addEventListener("input", (e) => {
+      stopPlayback();
+      const v = Number(e.target.value);
+      state.replayIndex = v >= state.points.length ? null : v;
+      renderMap(true);
+    });
+
+    document.getElementById("btnPlay").addEventListener("click", () => {
+      const btn = document.getElementById("btnPlay");
+      if (state.playing) {
+        stopPlayback();
+        return;
+      }
+      if (state.points.length < 2) {
+        state.replayIndex = null;
+        renderMap(true);
+        return;
+      }
+      state.playing = true;
+      btn.innerText = "❚❚ 暂停";
+      state.replayIndex = 1;
+      renderMap(true);
+      state.playTimer = setInterval(() => {
+        if (state.replayIndex >= state.points.length) {
+          stopPlayback();
+          state.replayIndex = null;
+          renderMap(true);
+          return;
+        }
+        state.replayIndex += 1;
+        renderMap(true);
+      }, 180);
+    });
+
+    // 如果以手机/电脑本地 file:// 单文件方式打开，自动切入「零服务器直连 MQTT WebSocket」模式
+    if (window.location.protocol === "file:") {
+      const dlRow = document.getElementById("standaloneDownloadRow");
+      if (dlRow) dlRow.style.display = "none";
+      const simBtn = document.getElementById("btnSimulate");
+      if (simBtn) simBtn.style.display = "none";
+      switchDataSource("mqtt");
+    } else {
+      refreshFromBackend(true);
+    }
+    setInterval(() => {
+      if (state.source === "backend" && !state.playing) refreshFromBackend(false);
+    }, 3000);
+  </script>
+</body>
+</html>

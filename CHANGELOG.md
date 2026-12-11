@@ -1,0 +1,24 @@
+# 更新日志
+
+本文件记录项目的版本发布与关键工程改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+
+## [1.0.0] - 2026-12-11
+
+首次作为独立开源仓库发布，覆盖设备端固件、零依赖 Python 后端、Web 热力图看板、外场独立工具与全套文档。
+
+### 新增
+
+- 设备端 MicroPython 固件（`micropython/cell_probe/`）：支持 EC200U RSRP/SINR 采样、GNSS 定位、WGS-84 到 GCJ-02 坐标纠偏、LIS2DH12 运动自适应调频（2s/10s）、AHT20 温湿度与光敏采样，以及可选 1.8 寸 ST7735 屏幕刷新。
+- 双轨本地存储（`storage.py`）：支持 TF 卡优先、无卡自动降级 UFS；同时维护断网补传队列 `probe_q.jsonl` 与完整行程日志 `trip_log.jsonl`，并规避 EC200U 追加写偏移置零问题。
+- 汇聚后端（`server/`）：纯 Python 标准库实现 HTTP 服务、SQLite WAL 持久化、可调粒度地理网格聚合、连续弱信号告警、CSV/GeoJSON 导出与轻量级 MQTT 3.1.1 客户端。
+- 交互看板（`web/`）：内置 Leaflet 与 MapLibre GL 静态库，支持高德中文底图、高德卫星和 Z22 真矢量底图；提供手机横竖屏自适应布局、iOS/安卓定位按钮与远程 MQTT 指令面板。
+- 手机单文件直连版（`web/mobile_standalone.html`）与构建脚本（`tools/build_standalone_web.py`），支持脱离电脑和后端直接通过 WSS 接收实时点位并远程拉取板载历史行程。
+- 宿主机工具与一键脚本（`tools/`、`scripts/`）：Raw REPL 128 字节分片刷机与 CRC32 校验、USB 串口桥接与 `+QENG` 解析、板载行程拉取、全量验收脚本与参数化 VPS 云端部署脚本。
+- 自动化测试与 CI：10 个 `pytest` 单元测试和端到端用例，配套 GitHub Actions 工作流（`.github/workflows/ci.yml`）。
+
+### 开源整理与脱敏
+
+- 从多项目工作区抽离为独立仓库，清理构建缓存与运行期 SQLite 数据文件。
+- 默认 MQTT Broker 设为公共测试服务器 `broker.emqx.io`，Web 看板默认直连 OpenFreeMap 真矢量源与 EMQX WSS，部署到自有 HTTPS 域名时自动切换为同源 `/vec-ofm/` 与 `/mqtt`。
+- `scripts/deploy_cloud.sh` 改为显式接收 `<ssh-host> <public-ip> [https-domain]` 参数，移除硬编码主机地址与多项目共存片段。
+- 单元测试与公开文档中的示例坐标均改为通用地标或脱敏格式。

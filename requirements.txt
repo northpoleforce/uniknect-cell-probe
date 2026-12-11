@@ -1,0 +1,5 @@
+# server/ 后端仅依赖 Python 3.8+ 标准库，无需安装额外包。
+# 以下依赖仅用于宿主机刷机工具（tools/）与自动化测试（tests/）：
+
+pyserial>=3.5
+pytest>=6.2
