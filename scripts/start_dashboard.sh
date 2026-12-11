@@ -150,6 +150,25 @@ echo "=== 启动基站信号巡检探针后端与 Web 看板 ==="
 python3 -u "$ROOT_DIR/server/app.py" "${ARGS[@]}" &
 SERVER_PID=$!
 
+# 从相同的环境变量/令牌文件读取认证，避免把令牌放到命令行参数中。
+probe_request() {
+  python3 - "$ROOT_DIR/server" "$PORT" "$@" <<'PYREQUEST'
+import sys, urllib.request
+sys.path.insert(0, sys.argv[1])
+import security
+port, path = sys.argv[2:4]
+token = security.load_admin_token()
+headers = {"X-Admin-Token": token} if token else {}
+data = None
+if len(sys.argv) > 4:
+    data = sys.argv[4].encode()
+    headers["Content-Type"] = "application/json"
+req = urllib.request.Request("http://127.0.0.1:" + port + path, data=data, headers=headers)
+with urllib.request.urlopen(req, timeout=2) as response:
+    print(response.read().decode())
+PYREQUEST
+}
+
 # 严格等待：确认新进程存活 AND /api/health 返回的 pid 精确匹配 SERVER_PID
 READY=0
 for _ in $(seq 1 35); do
@@ -157,7 +176,7 @@ for _ in $(seq 1 35); do
     echo "[ERR] 后端进程提前退出，启动失败（请查看上方错误信息）。"
     exit 1
   fi
-  HEALTH_JSON="$(curl -fsS "http://127.0.0.1:${PORT}/api/health" 2>/dev/null || true)"
+  HEALTH_JSON="$(probe_request /api/health 2>/dev/null || true)"
   if [[ -n "$HEALTH_JSON" ]] && python3 -c '
 import json, sys
 try:
@@ -179,29 +198,24 @@ fi
 
 # 实机串口模式下默认清理遗留的上海/旧仿真轨迹，避免与真实设备城市混淆
 if [[ "$WITH_SERIAL" -eq 1 && "$WITH_SIM" -eq 0 && "$KEEP_SIM" -eq 0 ]]; then
-  curl -fsS -X POST "http://127.0.0.1:${PORT}/api/clear" \
-    -H "Content-Type: application/json" \
-    -d '{"dev":"sim_probe_01"}' >/dev/null 2>&1 || true
+  probe_request /api/clear '{"dev":"sim_probe_01"}' >/dev/null 2>&1 || true
   echo "[INFO] 已自动清理旧仿真数据 (sim_probe_01)，仅保留真实设备记录（如需保留可加 --keep-sim）。"
 fi
 
 if [[ "$WITH_SIM" -eq 1 ]]; then
-  curl -fsS -X POST "http://127.0.0.1:${PORT}/api/simulate" \
-    -H "Content-Type: application/json" \
-    -d '{"dev":"sim_probe_01"}' >/dev/null
+  probe_request /api/simulate '{"dev":"sim_probe_01"}' >/dev/null
   echo "[SIM] 已注入一组模拟路测与断网补传轨迹（已优先锚定实机所在城市）。"
 fi
 
 echo ""
 echo "====================================================================="
-echo "  Web 热力图看板已就绪（已绑定 0.0.0.0:${PORT}，支持本地全部子网访问）"
+echo "  Web 热力图看板已就绪（已绑定 0.0.0.0:${PORT}，远程 API 访问需要管理令牌）"
 echo "---------------------------------------------------------------------"
-python3 - "$PORT" <<'PY'
-import json, sys, urllib.request
+python3 - "$PORT" "$HEALTH_JSON" <<'PY'
+import json, sys
 port = sys.argv[1]
 try:
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2.0) as r:
-        urls = json.loads(r.read().decode("utf-8")).get("access_urls") or []
+    urls = json.loads(sys.argv[2]).get("access_urls") or []
 except Exception:
     urls = [{"iface": "lo", "cidr": "127.0.0.1/8", "url": f"http://127.0.0.1:{port}"}]
 for item in urls:

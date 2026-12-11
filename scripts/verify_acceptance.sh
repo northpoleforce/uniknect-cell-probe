@@ -12,8 +12,10 @@ python3 -m py_compile \
   "$ROOT_DIR"/micropython/cell_probe/*.py \
   "$ROOT_DIR"/server/*.py \
   "$ROOT_DIR"/tools/*.py \
-  "$ROOT_DIR"/tests/test_probe_pipeline.py
+  "$ROOT_DIR"/tests/*.py
 echo "  -> Python 语法校验 PASS"
+bash -n "$ROOT_DIR"/scripts/*.sh
+echo "  -> Shell 脚本语法校验 PASS"
 
 if command -v node >/dev/null 2>&1; then
   python3 -c "
@@ -34,8 +36,8 @@ else
 fi
 
 echo ""
-echo "[2/4] 运行单元测试与端到端集成测试 (pytest)..."
-python3 -m pytest -v "$ROOT_DIR/tests/test_probe_pipeline.py"
+echo "[2/4] 运行单元测试与安全集成测试 (pytest)..."
+python3 -m pytest -v "$ROOT_DIR/tests"
 
 echo ""
 echo "[3/4] 临时后端服务全接口闭环验收..."

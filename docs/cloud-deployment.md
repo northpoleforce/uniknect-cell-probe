@@ -1,5 +1,7 @@
 # 自建云服务器与 HTTPS 部署指南
 
+> **安全风险：**采样、轨迹和导出等 API 包含敏感位置数据；反向代理或远程访问必须配置管理令牌和 HTTPS。默认公共 MQTT 使用明文连接，云部署中的匿名监听也可能让他人读取或伪造数据。请只在隔离环境中使用；部署前须为 MQTT 配置认证、主题权限和加密通道。
+
 如果只在电脑本地试跑，用 `./scripts/start_dashboard.sh` 就够了。但只要想带着板子出门、随时掏出手机看实时信号热力图，并正常调用手机的 GPS 定位按钮，就需要一台公网 Linux 主机配好 HTTPS 和私有 MQTT Broker。
 
 iOS Safari 和安卓 Chrome 都会拦截非 HTTPS 网页的 Geolocation 定位请求，HTTPS 页面也无法连明文 `ws://`。因此下面这套部署方案直接把 Nginx 443 HTTPS、Mosquitto WSS 代理和 OpenFreeMap 真矢量瓦片 7 天本地缓存一次性配齐。
@@ -13,7 +15,7 @@ iOS Safari 和安卓 Chrome 都会拦截非 HTTPS 网页的 Geolocation 定位�
    - `22`（SSH 运维）
    - `80`（HTTP 自动跳转 HTTPS 与 Let's Encrypt 证书续签验证）
    - `443`（HTTPS 看板与 WSS `/mqtt`）
-   - `1883`（开发板 4G 直连私有 MQTT Broker；如计划启用账密认证，见第 6 节）
+   - MQTT 端口仅向经过授权的设备网络开放；不要将匿名或明文监听直接暴露到公网。
 3. 本机已配置到服务器的免密 SSH 登录（例如在 `~/.ssh/config` 中配置别名 `my-vps`）：
 
 ```bash
@@ -31,23 +33,22 @@ apt update
 apt install -y python3 nginx mosquitto certbot
 ```
 
-配置 Mosquitto 同时监听 4G 设备用的 TCP `1883` 和供本机 Nginx 反代用的 WebSocket `127.0.0.1:8083`：
+为 MQTT 配置独立设备凭据、主题 ACL 和加密传输，浏览器访问也需要鉴权。现有设备端和部署脚本尚未提供经过验证的完整加密方案，不应直接接入公网；在完成适配和端到端验证前，仅在隔离测试网络使用模拟数据。不要运行尚未完成审查的 `scripts/harden_mosquitto.sh`。
 
-```bash
-cat >/etc/mosquitto/conf.d/quectel-probe.conf <<'EOF'
-listener 1883 0.0.0.0
-allow_anonymous true
+## API 令牌与反向代理配置
 
-listener 8083 127.0.0.1
-protocol websockets
-allow_anonymous true
-EOF
+在服务器以 root 身份先创建 `/etc/uniknect/probe.env`（systemd 读取；不要提交或分享），将示例值替换为用 `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` 生成的随机值：
 
-systemctl enable --now mosquitto
-systemctl restart mosquitto
+```text
+UNIKNECT_ADMIN_TOKEN=替换为生成的随机令牌
+UNIKNECT_PUBLIC_ORIGIN=https://203-0-113-10.sslip.io
 ```
 
-如果准备长期公网运行，建议在跑通后给 Mosquitto 配置用户名和密码（`mosquitto_passwd`），再同步填入板载 `micropython/cell_probe/config.py` 的 `MQTT_USER` 与 `MQTT_PASSWORD`。
+执行 `chmod 600 /etc/uniknect/probe.env`，确保 URL 为浏览器使用的准确 scheme、主机和端口，不带路径或末尾斜杠。每次更改后重启服务。部署脚本启用 `UNIKNECT_REQUIRE_TOKEN=1`，缺少令牌时后端拒绝启动；通过其他方式部署反代时也应设置此项，并且只允许代理访问后端端口。不要依赖代理头判定客户端身份，也不要用 HTTP 传输真实令牌或数据。初次申请证书的 HTTP 阶段只用于 ACME，不要登录或传输敏感数据。
+
+部署脚本会在同步文件和重启服务前检查令牌，并在重启后使用同一配置认证健康检查。如果使用 `UNIKNECT_ADMIN_TOKEN_FILE`，该文件还必须可由 `uniknect-probe` 服务账号读取；不要把凭据加入命令行。浏览器 MQTT 账号或密码只能通过 `wss://` 发送，地址中不得包含账号密码。
+
+所有 API 包括健康、统计、轨迹、告警和导出都需要令牌；网页访问 HTTPS 地址后输入令牌，令牌保存在当前标签页。其他客户端用 `X-Admin-Token` 或 Bearer 请求头，不要把令牌放在 URL 中。浏览器请求的 Origin 必须与配置一致；通过不同域名访问时须调整配置。修改令牌会使旧标签页失效。此方案使用共享管理员令牌，没有用户级权限、速率限制或令牌撤销列表；它不保护 MQTT、公共静态页面、本机用户或已经获得令牌的脚本。地图第三方资源和 MQTT 也需要独立审查。
 
 ## 3. 首次部署 HTTP 服务并申请 HTTPS 证书
 
@@ -111,7 +112,7 @@ MQTT_PORT = 1883
 curl -I http://203.0.113.10/
 
 # 2. 检查 HTTPS 看板健康接口与 MQTT 连接状态
-curl -fsS https://203-0-113-10.sslip.io/api/health
+curl -fsS -H "X-Admin-Token: $UNIKNECT_ADMIN_TOKEN" https://203-0-113-10.sslip.io/api/health  # 在安全环境中先设置令牌
 
 # 3. 检查真矢量样式代理缓存（连续请求两次，第二次 X-Cache-Status 应为 HIT）
 curl -sI https://203-0-113-10.sslip.io/vec-ofm/styles/liberty | grep -i x-cache-status

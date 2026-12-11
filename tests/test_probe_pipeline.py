@@ -2,8 +2,11 @@
 
 import json
 import os
+import re
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -15,7 +18,9 @@ sys.path.insert(0, os.path.join(ROOT, "micropython", "cell_probe"))
 sys.path.insert(0, os.path.join(ROOT, "server"))
 
 import geo  # noqa: E402
+import app  # noqa: E402
 import mqtt_lite  # noqa: E402
+import pytest  # noqa: E402
 from probe_engine import ProbeStore, compute_grid, export_csv, export_geojson, parse_qeng_servingcell  # noqa: E402
 from simulate_drive import build_simulated_route  # noqa: E402
 from storage import ProbeStorage  # noqa: E402
@@ -126,6 +131,59 @@ def test_mqtt_lite_packet_codec():
     assert json.loads(payload.decode("utf-8")) == {"rsrp": -88}
     assert qos == 1
     assert pid == 7
+
+
+def test_mqtt_device_identity_and_custom_subscription(monkeypatch, tmp_path):
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def start_background(self, topics):
+            self.topics = topics
+
+    monkeypatch.setattr(app, "MQTTLiteClient", FakeClient)
+    httpd, ctx = create_server(host="127.0.0.1", port=0, db_path=str(tmp_path / "mqtt.db"), mqtt_topic="#")
+    try:
+        assert ctx.mqtt_client.topics == ["#"]
+        send = lambda topic, payload: ctx.mqtt_client.on_message(topic, json.dumps(payload).encode())
+        topic = "uniknect/cell_probe/probe_a/telemetry"
+        send(topic, {"dev": "probe_a", "seq": 1})
+        for invalid in ({"dev": "probe_b"}, {}, {"dev": 123}, {"dev": " probe_a "}, []):
+            send(topic, invalid)
+        for dev in ("", " probe_a", "probe_a ", "x" * 65):
+            send(f"uniknect/cell_probe/{dev}/telemetry", {"dev": dev})
+        # 自定义订阅仍接受其他格式，同时标准主题无论订阅设置如何都要校验。
+        send("custom/site/telemetry", {"dev": "custom_probe", "seq": 2})
+        rows = ctx.store.query_recent()
+        assert {(row["dev"], row["seq"]) for row in rows} == {("probe_a", 1), ("custom_probe", 2)}
+    finally:
+        httpd.server_close()
+        ctx.store.close()
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required for browser JavaScript tests")
+@pytest.mark.parametrize("page", ["index.html", "mobile_standalone.html"])
+def test_browser_mqtt_device_identity(page):
+    with open(os.path.join(ROOT, "web", page), encoding="utf-8") as f:
+        source = f.read()
+    match = re.search(r"function isValidProbeMqttIdentity\(topic, payload\) \{.*?\n    \}", source, re.S)
+    assert match is not None
+    assert 'if (!isValidProbeMqttIdentity(topic, p)) return;' in source
+    script = match.group() + """
+const assert = require('assert');
+for (const kind of ['telemetry', 'status']) {
+  const topic = `uniknect/cell_probe/probe_a/${kind}`;
+  assert(isValidProbeMqttIdentity(topic, {dev: 'probe_a'}));
+  for (const payload of [{dev: 'probe_b'}, {}, {dev: 123}, null, []]) {
+    assert(!isValidProbeMqttIdentity(topic, payload));
+  }
+  for (const dev of ['', ' probe_a', 'probe_a ', 'x'.repeat(65)]) {
+    assert(!isValidProbeMqttIdentity(`uniknect/cell_probe/${dev}/${kind}`, {dev}));
+  }
+}
+assert(!isValidProbeMqttIdentity('custom/site/probe_a/telemetry', {dev: 'probe_a'}));
+"""
+    subprocess.run(["node", "-e", script], check=True)
 
 
 def test_probe_store_alerts_filtering_and_grid():
@@ -552,3 +610,77 @@ def test_board_trip_log_streaming_and_rotation():
 
     trip.clear()
     assert trip.size_bytes() == 0
+
+
+def test_write_api_access_control_and_headers():
+    """写接口默认只认本机直连；带反代头的请求必须带令牌；跨站 Origin 被拒；响应带安全头且无 CORS。"""
+    import urllib.error
+
+    token = "t0ken-for-tests-0123456789"
+
+    def call(base, path, method="GET", headers=None, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(base + path, data=data, method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, dict(r.headers), json.loads(r.read().decode() or "{}")
+        except urllib.error.HTTPError as e:
+            return e.code, dict(e.headers), json.loads(e.read().decode() or "{}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        httpd, ctx = create_server(host="127.0.0.1", port=0, db_path=os.path.join(tmp, "sec.db"), enable_mqtt=False, admin_token=token)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            # 配置令牌后本机直连也必须携带令牌
+            st, _, _ = call(base, "/api/clear", "POST", {"Content-Type": "application/json"}, {})
+            assert st == 401
+            st, hdr, _ = call(base, "/api/clear", "POST", {"Content-Type": "application/json", "X-Admin-Token": token}, {})
+            assert st == 200
+            for name in ("X-Content-Type-Options", "X-Frame-Options", "Content-Security-Policy", "Referrer-Policy"):
+                assert name in hdr, name
+            assert "Access-Control-Allow-Origin" not in hdr
+
+            # 经反代（带 X-Forwarded-For）且没有令牌: 401
+            proxied = {"Content-Type": "application/json", "X-Forwarded-For": "203.0.113.9"}
+            st, _, _ = call(base, "/api/clear", "POST", proxied, {})
+            assert st == 401
+            st, _, _ = call(base, "/api/simulate", "POST", dict(proxied, **{"X-Admin-Token": "wrong-token-wrong-token"}), {})
+            assert st == 401
+            # 带正确令牌: 放行
+            st, _, _ = call(base, "/api/clear", "POST", dict(proxied, **{"X-Admin-Token": token}), {})
+            assert st == 200
+            st, _, _ = call(base, "/api/clear", "POST", dict(proxied, **{"Authorization": "Bearer " + token}), {})
+            assert st == 200
+
+            # 跨站 Origin 即使在本机也被拒
+            st, _, _ = call(base, "/api/clear", "POST", {"Content-Type": "application/json", "Origin": "https://evil.example"}, {})
+            assert st == 403
+
+            # 健康接口也包含位置统计，必须鉴权
+            st, _, _ = call(base, "/api/health", headers={"X-Forwarded-For": "203.0.113.9"})
+            assert st == 401
+            st, _, loc = call(base, "/api/health", headers={"X-Admin-Token": token})
+            assert "pid" in loc and len(loc["access_urls"]) >= 1
+
+            # 预检请求不开放跨域
+            st, hdr, _ = call(base, "/api/clear", "OPTIONS", {"Origin": "https://evil.example"})
+            assert st == 405 and "Access-Control-Allow-Origin" not in hdr
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            ctx.store.close()
+
+    # 未配置令牌时，反代来的写请求一律 403
+    with tempfile.TemporaryDirectory() as tmp:
+        httpd, ctx = create_server(host="127.0.0.1", port=0, db_path=os.path.join(tmp, "sec2.db"), enable_mqtt=False)
+        port = httpd.server_address[1]
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            st, _, _ = call(f"http://127.0.0.1:{port}", "/api/clear", "POST", {"Content-Type": "application/json", "X-Real-IP": "203.0.113.9"}, {})
+            assert st == 403
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            ctx.store.close()

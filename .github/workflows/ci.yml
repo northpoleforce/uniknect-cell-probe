@@ -32,7 +32,7 @@ jobs:
             micropython/cell_probe/*.py \
             server/*.py \
             tools/*.py \
-            tests/test_probe_pipeline.py
+            tests/*.py
 
       - name: Frontend inline JS syntax check
         run: |
@@ -54,5 +54,8 @@ jobs:
           python tools/build_standalone_web.py
           git diff --exit-code web/mobile_standalone.html
 
+      - name: Shell script syntax check
+        run: bash -n scripts/*.sh
+
       - name: Run pytest suite
-        run: python -m pytest -v tests/test_probe_pipeline.py
+        run: python -m pytest -v tests

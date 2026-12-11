@@ -1,5 +1,7 @@
 # 基站信号巡检探针（UniKnect Cell Probe）
 
+> **安全风险：**采样、轨迹和导出等 API 包含敏感位置数据；反向代理或远程访问必须配置管理令牌和 HTTPS。默认公共 MQTT 使用明文连接，云部署中的匿名监听也可能让他人读取或伪造数据。请只在隔离环境中使用；部署前须为 MQTT 配置认证、主题权限和加密通道。
+
 用一块 4G Cat.1 开发板做一套随身基站信号路测工具。插上充电宝就能带着走，一路上自动记录 4G 信号质量（RSRP、SINR、CSQ）和 GNSS 经纬度，有网时通过 MQTT 发给后端，进地库或隧道断网了就先写进板载 TF 卡或 UFS，出来后再按顺序补传。电脑和手机打开网页，就能看到按地理网格聚合的覆盖热力图和弱信号告警。
 
 硬件基于移远 UniKnect Gen1 Pro（STM32 NUCLEO-F413ZH 主控 + QADP-EC200UCNAA-Arduino 载板），设备端跑 MicroPython，服务端只用 Python 标准库加 SQLite，前端静态库全托管在本地，不依赖商业地图 Key 也能直接跑起来。
@@ -35,6 +37,18 @@ cd uniknect-cell-probe
 ```
 
 脚本会启动 `server/app.py`，注入一段包含弱覆盖与断网补传标记的模拟轨迹，并在终端打印本机所有网卡对应的访问地址（默认 `http://127.0.0.1:8088`）。浏览器打开就能体验网格热力图、告警列表和 CSV/GeoJSON 导出。
+
+### API 访问与认证
+
+未设置令牌时，API 仅允许直接从本机通过 `localhost`、`127.0.0.1` 或 `[::1]` 访问；局域网设备不能直接读取。设置令牌后，本机和远程的所有 `/api/` 请求都必须携带令牌。令牌至少 16 字符，建议用 `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` 生成，保存在当前用户可读的私密文件中：
+
+```bash
+export UNIKNECT_ADMIN_TOKEN_FILE="$HOME/.config/uniknect-probe-token"
+# 将生成的令牌写入该文件后，执行 chmod 600 "$UNIKNECT_ADMIN_TOKEN_FILE"
+./scripts/start_dashboard.sh --no-mqtt --sim
+```
+
+网页首次读取 API 时输入令牌，保存在当前标签页的 `sessionStorage`，关闭标签页后清除；导出也使用同一令牌。脚本客户端可使用 `X-Admin-Token` 或 `Authorization: Bearer`，写入必须带 `Content-Type: application/json`。直接在网络中发送令牌前必须提供 HTTPS；反向代理部署还需设置 `UNIKNECT_PUBLIC_ORIGIN` 和 `UNIKNECT_REQUIRE_TOKEN=1`，详见[部署指南](docs/cloud-deployment.md)。不要依赖 `X-Forwarded-*` 来判断可信客户端：代理若未转发这些头，且把 Host 改为 localhost，未配置令牌时远程请求可能被误认为本机。静态页面和地图瓦片不受 API 令牌保护；此令牌也不会保护 MQTT 或本机其他进程访问。
 
 ### 2. 接上开发板，刷入固件并实时查看
 

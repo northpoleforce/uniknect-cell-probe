@@ -34,3 +34,7 @@ Thumbs.db
 *.swp
 *.swo
 *~
+
+# MQTT 凭据与本地生成的密钥
+.mqtt-credentials*
+*.env

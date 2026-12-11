@@ -50,6 +50,36 @@ for attempt in 1 2 3; do
   sleep 2
 done
 
+# 在同步文件或重启服务之前，按 systemd 的 EnvironmentFile 规则检查配置。
+# 使用服务账号读取令牌文件，以提前发现权限问题；不执行环境文件中的 shell 代码。
+ssh $SSH_OPTS "$REMOTE_HOST" bash -s <<'PREFLIGHT_EOF'
+set -euo pipefail
+id -u uniknect-probe >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin uniknect-probe
+if [ ! -f /etc/uniknect/probe.env ]; then
+  echo "[ERROR] 请先配置 /etc/uniknect/probe.env 中的管理令牌" >&2
+  exit 1
+fi
+if ! systemd-run --quiet --wait --pipe --collect --uid=uniknect-probe \
+  -p EnvironmentFile=/etc/uniknect/probe.env /usr/bin/python3 -c '
+import os, sys
+try:
+    token = os.environ.get("UNIKNECT_ADMIN_TOKEN")
+    if not token and os.environ.get("UNIKNECT_ADMIN_TOKEN_FILE"):
+        with open(os.environ["UNIKNECT_ADMIN_TOKEN_FILE"], encoding="utf-8") as f:
+            token = f.read().strip()
+    token = (token or "").strip()
+    encoded = token.encode("latin-1")
+    if len(token) < 16 or any(c in encoded for c in (b"\r", b"\n", b"\x00")):
+        raise ValueError()
+except Exception:
+    print("[ERROR] 管理令牌无效或服务账号无法读取令牌文件", file=sys.stderr)
+    sys.exit(1)
+'; then
+  echo "[ERROR] 部署前令牌配置检查失败；请检查 /etc/uniknect/probe.env" >&2
+  exit 1
+fi
+PREFLIGHT_EOF
+
 rsync -az --delete -e "ssh $SSH_OPTS" \
   --exclude '*.db' --exclude '*.db-*' --exclude '__pycache__' \
   "$ROOT_DIR/server/" "${REMOTE_HOST}:${REMOTE_DIR}/server/"
@@ -76,6 +106,13 @@ if [ "$HAS_CERT" -eq 1 ]; then
   HTTPS_ARG="--https-url https://${HTTPS_DOMAIN}"
 fi
 
+# 专用低权限账号运行后端，数据目录之外只读
+id -u uniknect-probe >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin uniknect-probe
+mkdir -p "${REMOTE_DIR}/data" /etc/uniknect
+chown -R uniknect-probe:uniknect-probe "${REMOTE_DIR}/data"
+chmod 750 "${REMOTE_DIR}/data"
+# 令牌与 MQTT 凭据由 systemd 从环境文件加载，不写进命令行。
+
 cat >/etc/systemd/system/quectel-probe.service <<EOF
 [Unit]
 Description=UniKnect Cell Signal Probe Backend & Web Dashboard
@@ -84,10 +121,23 @@ Wants=network-online.target mosquitto.service
 
 [Service]
 Type=simple
+User=uniknect-probe
+Group=uniknect-probe
 WorkingDirectory=${REMOTE_DIR}/server
-ExecStart=/usr/bin/python3 -u ${REMOTE_DIR}/server/app.py --host 0.0.0.0 --port 8088 --broker 127.0.0.1 --mqtt-port 1883 --db ${REMOTE_DIR}/data/probe_data.db --public-host ${PUBLIC_IP} ${HTTPS_ARG}
+EnvironmentFile=-/etc/uniknect/probe.env
+Environment=UNIKNECT_REQUIRE_TOKEN=1
+ExecStart=/usr/bin/python3 -u ${REMOTE_DIR}/server/app.py --host 127.0.0.1 --port 8088 --broker 127.0.0.1 --mqtt-port 1883 --db ${REMOTE_DIR}/data/probe_data.db --public-host ${PUBLIC_IP} ${HTTPS_ARG}
 Restart=always
 RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadWritePaths=${REMOTE_DIR}/data
 StandardOutput=journal
 StandardError=journal
 
@@ -98,9 +148,21 @@ EOF
 mkdir -p /var/cache/nginx/ofm
 chown -R www-data:www-data /var/cache/nginx/ofm || true
 
+
+cat >/etc/nginx/snippets/uniknect-probe-security.conf <<'EOF'
+server_tokens off;
+add_header X-Content-Type-Options "nosniff" always;
+add_header X-Frame-Options "DENY" always;
+add_header Referrer-Policy "no-referrer" always;
+add_header Permissions-Policy "geolocation=(self), camera=(), microphone=()" always;
+location ~ /\.(?!well-known/) { deny all; return 404; }
+EOF
+
 if [ "$HAS_CERT" -eq 1 ]; then
 cat >/etc/nginx/sites-available/quectel-probe <<EOF
 proxy_cache_path /var/cache/nginx/ofm levels=1:2 keys_zone=ofm_cache:32m max_size=512m inactive=7d use_temp_path=off;
+limit_req_zone \$binary_remote_addr zone=uniknect_probe_api:10m rate=20r/s;
+limit_conn_zone \$binary_remote_addr zone=uniknect_probe_conn:10m;
 
 server {
     listen 80 default_server;
@@ -128,8 +190,13 @@ server {
     ssl_prefer_server_ciphers on;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
+    include /etc/nginx/snippets/uniknect-probe-security.conf;
+    add_header Strict-Transport-Security "max-age=15552000" always;
 
-    client_max_body_size 4m;
+    client_max_body_size 1m;
+    client_body_timeout 15s;
+    client_header_timeout 15s;
+    limit_conn uniknect_probe_conn 40;
     gzip on;
     gzip_comp_level 6;
     gzip_min_length 512;
@@ -172,6 +239,7 @@ server {
     }
 
     location / {
+        limit_req zone=uniknect_probe_api burst=40 nodelay;
         proxy_pass http://127.0.0.1:8088;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -183,12 +251,16 @@ server {
 EOF
 else
 cat >/etc/nginx/sites-available/quectel-probe <<EOF
+limit_req_zone \$binary_remote_addr zone=uniknect_probe_api:10m rate=20r/s;
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name _;
+    include /etc/nginx/snippets/uniknect-probe-security.conf;
 
-    client_max_body_size 4m;
+    client_max_body_size 1m;
+    client_body_timeout 15s;
+    client_header_timeout 15s;
     gzip on;
     gzip_comp_level 6;
     gzip_min_length 1024;
@@ -212,6 +284,7 @@ server {
     }
 
     location / {
+        limit_req zone=uniknect_probe_api burst=40 nodelay;
         proxy_pass http://127.0.0.1:8088;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -231,7 +304,23 @@ systemctl enable --now mosquitto quectel-probe nginx
 systemctl restart quectel-probe nginx
 
 sleep 1.5
-curl -fsS http://127.0.0.1:8088/api/health
+# 与服务使用相同的环境文件和运行账号；令牌只存在于进程内存中。
+systemd-run --quiet --wait --pipe --collect --uid=uniknect-probe \
+  -p EnvironmentFile=/etc/uniknect/probe.env /usr/bin/python3 -c '
+import sys, urllib.request
+sys.path.insert(0, sys.argv[1] + "/server")
+try:
+    import security
+    token = security.load_admin_token()
+    if not token:
+        raise ValueError()
+    request = urllib.request.Request("http://127.0.0.1:8088/api/health", headers={"X-Admin-Token": token})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        print(response.read().decode("utf-8"))
+except Exception:
+    print("[ERROR] 后端健康检查失败，请检查服务状态与令牌配置", file=sys.stderr)
+    sys.exit(1)
+' "$REMOTE_DIR"
 echo ""
 ss -tlnp | grep -E ":80 |:443 |:8088 |:1883 |:8083 " || true
 REMOTE_EOF

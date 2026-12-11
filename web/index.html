@@ -664,6 +664,11 @@
         <div class="row" id="mqttUrlRow" style="display:none;">
           <span>WS地址</span>
           <input id="mqttWsInput" type="text" value="wss://broker.emqx.io:8084/mqtt" />
+        </div>
+        <div class="row" id="mqttAuthRow" style="display:none;">
+          <span>账号</span>
+          <input id="mqttUserInput" type="text" autocomplete="off" placeholder="可选" style="max-width:90px;" />
+          <input id="mqttPassInput" type="password" autocomplete="off" placeholder="密码" style="max-width:90px;" />
           <button id="btnMqttConnect" class="secondary" style="padding:5px 8px;">连接</button>
         </div>
         <div id="mqttCmdPanel" style="display:none;flex-direction:column;gap:6px;padding:8px;background:rgba(15,23,42,0.55);border:1px solid rgba(56,189,248,0.3);border-radius:6px;">
@@ -856,6 +861,54 @@
       myLocation: null, // { lat, lon, accuracy, sourceLabel } (WGS-84)
     };
 
+    // 服务端返回 401 时提示输入令牌，只保存在当前标签页的 sessionStorage。
+    async function adminFetch(url, opts = {}) {
+      const loc = window.location;
+      const safeForToken = !loc || loc.protocol === "https:" ||
+        (loc.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(loc.hostname));
+      if (!safeForToken && sessionStorage.getItem("uniknect_admin_token")) {
+        window.alert("请使用 HTTPS 访问远程服务，避免泄露管理令牌。");
+        return null;
+      }
+      const send = (token) => {
+        const headers = Object.assign({}, opts.headers || {});
+        if (token) headers["X-Admin-Token"] = token;
+        if ((opts.method || "GET").toUpperCase() === "POST") headers["Content-Type"] = "application/json";
+        return fetch(url, Object.assign({}, opts, { headers }));
+      };
+      try {
+        let res = await send(sessionStorage.getItem("uniknect_admin_token"));
+        if (res.status === 401) {
+          if (!safeForToken) { window.alert("请使用 HTTPS 访问远程服务，避免泄露管理令牌。"); return null; }
+          sessionStorage.removeItem("uniknect_admin_token");
+          const typed = window.prompt("此操作需要管理令牌，请输入：");
+          if (!typed || !typed.trim()) return null;
+          res = await send(typed.trim());
+          if (res.ok) sessionStorage.setItem("uniknect_admin_token", typed.trim());
+        }
+        if (res.status === 401) window.alert("管理令牌无效，请检查后重试。");
+        else if (res.status === 403) window.alert("写入被拒绝。请确认通过同源地址访问；远程写入还需要服务端配置管理令牌。");
+        else if (!res.ok) window.alert(`操作失败：HTTP ${res.status}。`);
+        return res;
+      } catch (_) {
+        window.alert("操作失败：无法连接到服务端，请检查网络后重试。");
+        return null;
+      }
+    }
+
+    async function downloadBackend(url, filename) {
+      const res = await adminFetch(url);
+      if (!res || !res.ok) return;
+      const objectUrl = URL.createObjectURL(await res.blob());
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    }
+
     function escapeHtml(val) {
       return String(val ?? "")
         .replace(/&/g, "&amp;")
@@ -863,6 +916,15 @@
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
+    }
+
+    function safeHttpUrl(value) {
+      try {
+        const url = new URL(String(value || ""));
+        return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
+      } catch (_) {
+        return "";
+      }
     }
 
     function isGcjBasemap(bm) {
@@ -1640,12 +1702,15 @@
         el.innerHTML = `<div style="color:var(--muted);">当前页面地址: ${escapeHtml(window.location.origin)}</div>`;
         return;
       }
-      el.innerHTML = urls.map(item => `
+      el.innerHTML = urls.map(item => {
+        const safeUrl = safeHttpUrl(item.url);
+        return `
         <div class="subnet-item">
           <span style="color:var(--muted);">${escapeHtml(item.iface)} (${escapeHtml(item.cidr)})</span>
-          <a href="${escapeHtml(item.url)}" target="_blank" rel="noopener">${escapeHtml(item.url)}</a>
+          ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(safeUrl)}</a>` : `<span>${escapeHtml(item.url)}</span>`}
         </div>
-      `).join("");
+      `;
+      }).join("");
     }
 
     function updateMapOverlay(visibleCoordCount) {
@@ -2012,12 +2077,16 @@
       const q = buildFilterQuery();
 
       try {
-        const [hRes, pRes, gRes, aRes, rRes] = await Promise.all([
-          fetch(`/api/health?dev=${encodeURIComponent(dev)}`, { signal: ctrl.signal }),
-          fetch(`/api/points?${q}`, { signal: ctrl.signal }),
-          fetch(`/api/grid?${q}&cell_m=${encodeURIComponent(cellM)}&coord=${coord}`, { signal: ctrl.signal }),
-          fetch(`/api/alerts?dev=${encodeURIComponent(dev)}`, { signal: ctrl.signal }),
-          fetch(`/api/recent?dev=${encodeURIComponent(dev)}&limit=30`, { signal: ctrl.signal }),
+        const hRes = await adminFetch(`/api/health?dev=${encodeURIComponent(dev)}`, { signal: ctrl.signal });
+        if (!hRes || !hRes.ok) throw new Error("authentication failed");
+        const headers = {};
+        const token = sessionStorage.getItem("uniknect_admin_token");
+        if (token) headers["X-Admin-Token"] = token;
+        const [pRes, gRes, aRes, rRes] = await Promise.all([
+          fetch(`/api/points?${q}`, { signal: ctrl.signal, headers }),
+          fetch(`/api/grid?${q}&cell_m=${encodeURIComponent(cellM)}&coord=${coord}`, { signal: ctrl.signal, headers }),
+          fetch(`/api/alerts?dev=${encodeURIComponent(dev)}`, { signal: ctrl.signal, headers }),
+          fetch(`/api/recent?dev=${encodeURIComponent(dev)}&limit=30`, { signal: ctrl.signal, headers }),
         ]);
         if (!hRes.ok || !pRes.ok || !gRes.ok || !aRes.ok || !rRes.ok) {
           throw new Error(`HTTP ${hRes.status}/${pRes.status}/${gRes.status}/${aRes.status}/${rRes.status}`);
@@ -2194,6 +2263,15 @@
       statusEl.innerText = `已向 ${targetDev} 下发指令: ${cmdObj.cmd} ...`;
     }
 
+    function isValidProbeMqttIdentity(topic, payload) {
+      const parts = topic.split("/");
+      const dev = parts[2];
+      return parts.length === 4 && parts[0] === "uniknect" && parts[1] === "cell_probe" &&
+        (parts[3] === "telemetry" || parts[3] === "status") &&
+        !!dev && dev.length <= 64 && dev === dev.trim() &&
+        payload !== null && typeof payload === "object" && !Array.isArray(payload) && payload.dev === dev;
+    }
+
     function connectDirectMqtt() {
       stopPlayback();
       if (state.mqttClient) {
@@ -2206,9 +2284,25 @@
       }
       const url = document.getElementById("mqttWsInput").value.trim();
       if (!url) return;
+      const mqttUser = (document.getElementById("mqttUserInput") || {}).value || "";
+      const mqttPass = (document.getElementById("mqttPassInput") || {}).value || "";
+      let parsedUrl;
+      try { parsedUrl = new URL(url); } catch (_) {}
+      if (!parsedUrl || !["ws:", "wss:"].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password) {
+        syncConnBadge("MQTT地址无效", "err");
+        document.getElementById("liveModeTag").innerText = "请输入不含账号密码的 ws:// 或 wss:// 地址";
+        return;
+      }
+      if ((mqttUser || mqttPass) && parsedUrl.protocol !== "wss:") {
+        syncConnBadge("MQTT凭据需要WSS", "err");
+        document.getElementById("liveModeTag").innerText = "账号或密码只能通过 wss:// 发送";
+        return;
+      }
       syncConnBadge("WS连接中...", "warn");
-
-      const client = window.mqtt.connect(url, { connectTimeout: 8000, reconnectPeriod: 4000 });
+      const mqttOpts = { connectTimeout: 8000, reconnectPeriod: 4000 };
+      if (mqttUser) mqttOpts.username = mqttUser;
+      if (mqttPass || mqttUser) mqttOpts.password = mqttPass;
+      const client = window.mqtt.connect(parsedUrl.href, mqttOpts);
       state.mqttClient = client;
       const streaksByDev = new Map();
 
@@ -2236,7 +2330,7 @@
       client.on("message", (topic, message) => {
         try {
           const p = JSON.parse(message.toString());
-          if (!p || typeof p !== "object") return;
+          if (!isValidProbeMqttIdentity(topic, p)) return;
 
           if (topic.endsWith("/status")) {
             const st = document.getElementById("boardEdgeStatus");
@@ -2308,6 +2402,7 @@
       state.source = mode;
       document.getElementById("dataSourceSelect").value = mode;
       document.getElementById("mqttUrlRow").style.display = mode === "mqtt" ? "flex" : "none";
+      document.getElementById("mqttAuthRow").style.display = mode === "mqtt" ? "flex" : "none";
       document.getElementById("mqttCmdPanel").style.display = mode === "mqtt" ? "flex" : "none";
       if (mode === "mqtt") {
         if (state.abortCtrl) { try { state.abortCtrl.abort(); } catch (_) {} }
@@ -2442,12 +2537,12 @@
         payload.lat = Number(c.lat.toFixed(6));
         payload.lon = Number(c.lng.toFixed(6));
       }
-      const res = await fetch("/api/simulate", {
+      const res = await adminFetch("/api/simulate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(`Simulate failed: HTTP ${res.status}`);
+      if (!res || !res.ok) return;
       await refreshFromBackend(true);
       if (isCompactViewport()) setDrawerOpen(false);
     }));
@@ -2458,11 +2553,12 @@
       state.centeredScope = null;
       state.replayIndex = null;
       if (state.source === "backend") {
-        await fetch("/api/clear", {
+        const res = await adminFetch("/api/clear", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ dev: "sim_probe_01" }),
         });
+        if (!res || !res.ok) return;
         await refreshFromBackend(true);
       } else {
         state.points = state.points.filter(p => !String(p.dev || "").startsWith("sim_"));
@@ -2477,7 +2573,8 @@
       state.centeredScope = null;
       state.replayIndex = null;
       if (state.source === "backend") {
-        await fetch("/api/clear", { method: "POST" });
+        const res = await adminFetch("/api/clear", { method: "POST" });
+        if (!res || !res.ok) return;
         await refreshFromBackend(true);
       } else {
         state.points = [];
@@ -2518,7 +2615,7 @@
       if (state.source === "mqtt") {
         exportCsvClient();
       } else {
-        window.open(`/api/export.csv?${buildFilterQuery()}`, "_blank");
+        downloadBackend(`/api/export.csv?${buildFilterQuery()}`, "cell_probe_drive_test.csv");
       }
     });
 
@@ -2527,7 +2624,7 @@
         exportGeoJsonClient();
       } else {
         const coord = isGcjBasemap(document.getElementById("basemapSelect").value) ? "gcj02" : "wgs84";
-        window.open(`/api/export.geojson?${buildFilterQuery()}&coord=${coord}`, "_blank");
+        downloadBackend(`/api/export.geojson?${buildFilterQuery()}&coord=${coord}`, "cell_probe_drive_test.geojson");
       }
     });
 

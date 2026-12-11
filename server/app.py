@@ -14,6 +14,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import security
 from mqtt_lite import MQTTLiteClient
 from probe_engine import ProbeStore, compute_grid, export_csv, export_geojson
 from simulate_drive import build_simulated_route
@@ -22,6 +23,8 @@ WEB_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web"))
 VENDOR_DIR = os.path.join(WEB_DIR, "vendor")
 DEFAULT_DB = os.path.abspath(os.path.join(os.path.dirname(__file__), "probe_data.db"))
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB 请求体上限，防止恶意大包 OOM
+MAX_INGEST_BATCH = 500             # 单次批量写入条数上限
+REQUEST_TIMEOUT_S = 20             # 单个连接读写超时，抵御慢速连接占满线程
 
 STATIC_MIME = {
     ".js": "application/javascript; charset=utf-8",
@@ -110,7 +113,7 @@ def get_local_access_urls(host, port, public_host=None, https_url=None):
 
 
 class ProbeServerContext:
-    def __init__(self, store, mqtt_client=None, mqtt_topic="uniknect/cell_probe/+/telemetry", host="0.0.0.0", port=8088, public_host=None, https_url=None):
+    def __init__(self, store, mqtt_client=None, mqtt_topic="uniknect/cell_probe/+/telemetry", host="0.0.0.0", port=8088, public_host=None, https_url=None, admin_token=None, public_origin=None):
         self.store = store
         self.mqtt_client = mqtt_client
         self.mqtt_topic = mqtt_topic
@@ -120,10 +123,16 @@ class ProbeServerContext:
         self.port = port
         self.public_host = public_host
         self.https_url = https_url
+        self.admin_token = admin_token
+        self.public_origin = public_origin
 
 
 def make_handler(ctx):
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S
+        server_version = "UniKnectProbe"
+        sys_version = ""
+
         def log_message(self, fmt, *args):
             # 保持控制台输出清爽，仅打印 API 异常
             pass
@@ -138,8 +147,8 @@ def make_handler(ctx):
             body = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
+            security.apply_security_headers(self)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self._safe_write(body)
@@ -147,7 +156,7 @@ def make_handler(ctx):
         def _send_bytes(self, data, content_type, status=HTTPStatus.OK, filename=None, cache_control=None):
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            security.apply_security_headers(self)
             if cache_control:
                 self.send_header("Cache-Control", cache_control)
             if filename:
@@ -225,11 +234,17 @@ def make_handler(ctx):
                 self._send_bytes(f.read(), ctype, cache_control="public, max-age=86400")
 
         def do_OPTIONS(self):
-            self.send_response(HTTPStatus.NO_CONTENT)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            # 不开放跨域：浏览器预检请求一律得到 405，只有同源页面能调用接口
+            self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+            self.send_header("Allow", "GET, POST")
+            self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _require_access(self, write=False):
+            ok, status, msg = security.check_access(self, ctx.admin_token, ctx.public_origin, write=write)
+            if not ok:
+                self._send_json({"error": msg}, status)
+            return ok
 
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -263,22 +278,29 @@ def make_handler(ctx):
                 self.end_headers()
                 return
 
+            if path.startswith("/api/") and not self._require_access():
+                return
+
             try:
                 if path == "/api/health":
                     dev = qs.get("dev", [None])[0] or None
                     stats = ctx.store.get_stats(dev=dev)
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "pid": os.getpid(),
-                            "server_ts": int(time.time()),
-                            "mqtt_connected": bool(ctx.mqtt_client and ctx.mqtt_client.connected),
-                            "mqtt_status": ctx.mqtt_status,
-                            "mqtt_topic": ctx.mqtt_topic,
-                            "access_urls": get_local_access_urls(ctx.host, ctx.port, public_host=ctx.public_host, https_url=ctx.https_url),
-                            "stats": stats,
-                        }
-                    )
+                    payload = {
+                        "ok": True,
+                        "server_ts": int(time.time()),
+                        "mqtt_connected": bool(ctx.mqtt_client and ctx.mqtt_client.connected),
+                        "mqtt_topic": ctx.mqtt_topic,
+                        "access_urls": [],
+                        "stats": stats,
+                    }
+                    # 网卡地址、进程号、MQTT 内部状态只对本机或持令牌者开放
+                    if security.can_see_internal_info(self, ctx.admin_token):
+                        payload["pid"] = os.getpid()
+                        payload["mqtt_status"] = ctx.mqtt_status
+                        payload["access_urls"] = get_local_access_urls(
+                            ctx.host, ctx.port, public_host=ctx.public_host, https_url=ctx.https_url
+                        )
+                    self._send_json(payload)
                     return
 
                 if path == "/api/stats":
@@ -321,7 +343,7 @@ def make_handler(ctx):
                     fp = self._parse_filter_params(qs)
                     pts = ctx.store.query_points(**fp)
                     csv_data = export_csv(pts).encode("utf-8-sig")
-                    self._send_bytes(csv_data, "text/csv; charset=utf-8", filename="cell_probe_drive_test.csv")
+                    self._send_bytes(csv_data, "text/csv; charset=utf-8", filename="cell_probe_drive_test.csv", cache_control="no-store")
                     return
 
                 if path == "/api/export.geojson":
@@ -331,7 +353,7 @@ def make_handler(ctx):
                         coord = "wgs84"
                     pts = ctx.store.query_points(**fp)
                     gj = json.dumps(export_geojson(pts, coord=coord), ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
-                    self._send_bytes(gj, "application/geo+json; charset=utf-8", filename="cell_probe_drive_test.geojson")
+                    self._send_bytes(gj, "application/geo+json; charset=utf-8", filename="cell_probe_drive_test.geojson", cache_control="no-store")
                     return
             except ValueError as e:
                 self._send_json({"error": f"Invalid parameter: {e}"}, HTTPStatus.BAD_REQUEST)
@@ -343,6 +365,9 @@ def make_handler(ctx):
             parsed = urlparse(self.path)
             path = parsed.path
 
+            if path in ("/api/ingest", "/api/simulate", "/api/clear") and not self._require_access(write=True):
+                return
+
             if path == "/api/ingest":
                 try:
                     body = self._read_json_body()
@@ -351,6 +376,9 @@ def make_handler(ctx):
                     return
                 try:
                     if isinstance(body, list):
+                        if len(body) > MAX_INGEST_BATCH:
+                            self._send_json({"error": f"Batch too large (max {MAX_INGEST_BATCH})"}, HTTPStatus.BAD_REQUEST)
+                            return
                         inserted = [ctx.store.ingest_point(item) for item in body]
                         self._send_json({"ok": True, "inserted": len(inserted)})
                     else:
@@ -429,20 +457,32 @@ def create_server(
     alert_consecutive_n=3,
     public_host=None,
     https_url=None,
+    admin_token=None,
+    mqtt_user=None,
+    mqtt_password=None,
+    public_origin=None,
 ):
     store = ProbeStore(db_path, rsrp_alert_dbm=rsrp_alert_dbm, alert_consecutive_n=alert_consecutive_n)
-    ctx = ProbeServerContext(store=store, mqtt_topic=mqtt_topic, host=host, port=port, public_host=public_host, https_url=https_url)
+    ctx = ProbeServerContext(store=store, mqtt_topic=mqtt_topic, host=host, port=port, public_host=public_host, https_url=https_url, admin_token=admin_token, public_origin=public_origin)
 
     if enable_mqtt:
         client = MQTTLiteClient(
             client_id=f"uniknect_server_{int(time.time()) % 10000}",
             host=mqtt_broker,
             port=mqtt_port,
+            username=mqtt_user,
+            password=mqtt_password,
         )
 
         def on_msg(topic, payload):
             try:
                 data = json.loads(payload.decode("utf-8"))
+                parts = topic.split("/")
+                if len(parts) == 4 and parts[:2] == ["uniknect", "cell_probe"] and parts[3] == "telemetry":
+                    dev = parts[2]
+                    if (not dev or len(dev) > 64 or dev != dev.strip()
+                            or not isinstance(data, dict) or data.get("dev") != dev):
+                        raise ValueError("MQTT topic and payload device identity mismatch or invalid")
                 row = store.ingest_point(data)
                 print(
                     f"[MQTT<-] topic={topic} dev={row['dev']} seq={row['seq']} "
@@ -477,7 +517,18 @@ def main():
     parser.add_argument("--no-mqtt", action="store_true")
     parser.add_argument("--public-host", default=None, help="云服务器公网 IP 或域名（可选，用于在看板与启动日志中展示公网地址）")
     parser.add_argument("--https-url", default=None, help="公网可信 HTTPS 访问地址（例如 https://probe.example.com）")
+    parser.add_argument("--admin-token", default=None, help="写接口管理令牌（建议改用环境变量 UNIKNECT_ADMIN_TOKEN，避免出现在进程列表里）")
+    parser.add_argument("--mqtt-user", default=None, help="MQTT 用户名（也可用环境变量 UNIKNECT_MQTT_USER）")
+    parser.add_argument("--mqtt-password", default=None, help="MQTT 密码（建议改用环境变量 UNIKNECT_MQTT_PASSWORD）")
     args = parser.parse_args()
+
+    admin_token = security.load_admin_token(args.admin_token)
+    if os.environ.get("UNIKNECT_REQUIRE_TOKEN") == "1" and not admin_token:
+        parser.error("UNIKNECT_REQUIRE_TOKEN=1 需要配置管理令牌")
+    mqtt_user, mqtt_password = security.load_mqtt_credentials(args.mqtt_user, args.mqtt_password)
+    public_origin = os.environ.get("UNIKNECT_PUBLIC_ORIGIN") or None
+    if public_origin and not security._origin(public_origin):
+        parser.error("UNIKNECT_PUBLIC_ORIGIN 必须是完整的 http(s) origin，例如 https://probe.example.com")
 
     try:
         httpd, ctx = create_server(
@@ -490,6 +541,10 @@ def main():
             enable_mqtt=not args.no_mqtt,
             public_host=args.public_host,
             https_url=args.https_url,
+            admin_token=admin_token,
+            mqtt_user=mqtt_user,
+            mqtt_password=mqtt_password,
+            public_origin=public_origin,
         )
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
@@ -502,6 +557,12 @@ def main():
         raise
 
     print(f"=== 基站信号巡检后端启动（监听 {args.host}:{ctx.port}）===")
+    if admin_token:
+        print("[SEC] 已启用管理令牌：所有 API 需携带 X-Admin-Token")
+    else:
+        print("[SEC] 未设置管理令牌：API 只接受来自本机的直连请求；反向代理部署必须配置令牌")
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print("[SEC] 当前监听了非回环地址，请只在可信局域网使用；公网部署请改为 127.0.0.1 并放在 Nginx 之后")
     for entry in get_local_access_urls(args.host, ctx.port, public_host=args.public_host, https_url=args.https_url):
         print(f"  - [{entry['iface']:16s} | {entry['cidr']:18s}]  {entry['url']}")
     try:

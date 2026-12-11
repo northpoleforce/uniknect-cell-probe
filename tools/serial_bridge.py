@@ -1,16 +1,19 @@
 # serial_bridge.py - USB 串口直连桥接器（监听开发板 [PROBE_JSON] 与 +QENG 小区行，实时灌入后端看板）
 
 import argparse
+import ipaddress
 import json
 import os
 import re
 import sys
 import time
 import urllib.request
+from urllib.parse import urlsplit
 import serial
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "server")))
 from probe_engine import parse_qeng_servingcell  # noqa: E402
+from security import load_admin_token  # noqa: E402
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -45,19 +48,35 @@ def extract_json_object(text):
     return None
 
 
-def post_point(ingest_url, record):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def post_point(ingest_url, record, admin_token=None):
+    parts = urlsplit(ingest_url)
+    if admin_token and parts.scheme != "https":
+        try:
+            is_loopback = parts.scheme == "http" and ipaddress.ip_address(parts.hostname).is_loopback
+        except ValueError:
+            is_loopback = False
+        if not is_loopback:
+            raise ValueError("管理令牌只能通过 HTTPS 或本机回环地址发送")
     body = json.dumps(record, ensure_ascii=False).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if admin_token:
+        headers["X-Admin-Token"] = admin_token
     req = urllib.request.Request(
         ingest_url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=4.0) as resp:
+    with urllib.request.build_opener(NoRedirect()).open(req, timeout=4.0) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def run_bridge(port="/dev/ttyACM0", baud=115200, ingest_url="http://127.0.0.1:8088/api/ingest"):
+def run_bridge(port="/dev/ttyACM0", baud=115200, ingest_url="http://127.0.0.1:8088/api/ingest", admin_token=None):
     print(f"=== USB 串口桥接启动: {port} ({baud}) -> {ingest_url} ===")
     last_cell = {}
 
@@ -100,7 +119,7 @@ def run_bridge(port="/dev/ttyACM0", baud=115200, ingest_url="http://127.0.0.1:80
                             for k in ("cell_id", "pci", "earfcn", "band", "rsrq", "rssi"):
                                 if rec.get(k) is None and last_cell.get(k) is not None:
                                     rec[k] = last_cell[k]
-                            res = post_point(ingest_url, rec)
+                            res = post_point(ingest_url, rec, admin_token=admin_token)
                             print(
                                 f"[BRIDGE->] seq={rec.get('seq')} rsrp={rec.get('rsrp')} "
                                 f"cell={rec.get('cell_id')} fix={rec.get('fix')} -> ok={res.get('ok')}"
@@ -124,12 +143,19 @@ def run_bridge(port="/dev/ttyACM0", baud=115200, ingest_url="http://127.0.0.1:80
 
 
 def main():
-    parser = argparse.ArgumentParser(description="将开发板串口遥测实时桥接至本地/云端看板后端")
+    parser = argparse.ArgumentParser(
+        description="将开发板串口遥测实时桥接至本地/云端看板后端",
+        epilog="远程写入可通过 UNIKNECT_ADMIN_TOKEN 或 UNIKNECT_ADMIN_TOKEN_FILE 配置管理令牌。",
+    )
     parser.add_argument("--port", default="/dev/ttyACM0")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--url", default="http://127.0.0.1:8088/api/ingest")
     args = parser.parse_args()
-    run_bridge(port=args.port, baud=args.baud, ingest_url=args.url)
+    try:
+        admin_token = load_admin_token()
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    run_bridge(port=args.port, baud=args.baud, ingest_url=args.url, admin_token=admin_token)
 
 
 if __name__ == "__main__":

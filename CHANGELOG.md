@@ -2,6 +2,16 @@
 
 本文件记录项目的版本发布与关键工程改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.1.0] - 2026-12-11
+
+### 安全与部署加固
+
+- 新增 `server/security.py`：支持 `UNIKNECT_ADMIN_TOKEN` / `UNIKNECT_ADMIN_TOKEN_FILE` 管理令牌认证、同源与 `Sec-Fetch-Site` 校验、反代识别、CSP 与安全响应头；移除通配 CORS 响应头并将 `OPTIONS` 收紧为 `405`。
+- 服务端与浏览器直连 MQTT 增加标准主题设备身份一致性校验；浏览器端 MQTT 凭据要求仅通过 `wss://` 发送，并对展示的子网 URL 增加 `http:`/`https:` 协议白名单，同步重建 `web/mobile_standalone.html`。
+- `tools/serial_bridge.py` 与 `scripts/start_dashboard.sh` 支持管理令牌认证并禁止向非回环明文 HTTP 地址发送令牌。
+- `scripts/deploy_cloud.sh` 引入专用低权限 systemd 账号与沙箱限制、Nginx 限流与安全头、部署前令牌预检及认证健康检查。
+- 新增 `tests/test_api_security.py`、`tests/test_cloud_deploy_security.py` 与 `tests/test_write_clients.py`，并全量接入 `scripts/verify_acceptance.sh` 与 GitHub Actions CI。
+
 ## [1.0.0] - 2026-12-11
 
 首次作为独立开源仓库发布，覆盖设备端固件、零依赖 Python 后端、Web 热力图看板、外场独立工具与全套文档。
