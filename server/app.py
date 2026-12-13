@@ -113,7 +113,7 @@ def get_local_access_urls(host, port, public_host=None, https_url=None):
 
 
 class ProbeServerContext:
-    def __init__(self, store, mqtt_client=None, mqtt_topic="uniknect/cell_probe/+/telemetry", host="0.0.0.0", port=8088, public_host=None, https_url=None, admin_token=None, public_origin=None):
+    def __init__(self, store, mqtt_client=None, mqtt_topic="uniknect/cell_probe/+/telemetry", host="0.0.0.0", port=8088, public_host=None, https_url=None, admin_token=None, public_origin=None, public_readonly=False, public_offset=(0.0, 0.0)):
         self.store = store
         self.mqtt_client = mqtt_client
         self.mqtt_topic = mqtt_topic
@@ -125,6 +125,8 @@ class ProbeServerContext:
         self.https_url = https_url
         self.admin_token = admin_token
         self.public_origin = public_origin
+        self.public_readonly = bool(public_readonly)
+        self.public_offset = (float(public_offset[0]), float(public_offset[1]))
 
 
 def make_handler(ctx):
@@ -240,11 +242,21 @@ def make_handler(ctx):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def _require_access(self, write=False):
-            ok, status, msg = security.check_access(self, ctx.admin_token, ctx.public_origin, write=write)
+        def _require_access(self, write=False, path=""):
+            ok, status, msg = security.check_access(
+                self,
+                ctx.admin_token,
+                ctx.public_origin,
+                write=write,
+                public_readonly=ctx.public_readonly,
+                path=path,
+            )
             if not ok:
                 self._send_json({"error": msg}, status)
             return ok
+
+        def _is_public_visitor(self):
+            return bool(ctx.public_readonly and ctx.admin_token and not security.has_valid_token(self, ctx.admin_token))
 
         def do_GET(self):
             parsed = urlparse(self.path)
@@ -278,20 +290,28 @@ def make_handler(ctx):
                 self.end_headers()
                 return
 
-            if path.startswith("/api/") and not self._require_access():
+            if path.startswith("/api/") and not self._require_access(write=False, path=path):
                 return
+
+            public_visitor = self._is_public_visitor()
+            off_lat, off_lon = ctx.public_offset
 
             try:
                 if path == "/api/health":
                     dev = qs.get("dev", [None])[0] or None
                     stats = ctx.store.get_stats(dev=dev)
+                    if public_visitor:
+                        stats = security.mask_stats_for_public(stats, off_lat, off_lon)
                     payload = {
                         "ok": True,
                         "server_ts": int(time.time()),
                         "mqtt_connected": bool(ctx.mqtt_client and ctx.mqtt_client.connected),
-                        "mqtt_topic": ctx.mqtt_topic,
+                        "mqtt_topic": "" if public_visitor else ctx.mqtt_topic,
                         "access_urls": [],
                         "stats": stats,
+                        "public_readonly": ctx.public_readonly,
+                        "public_masked": bool(public_visitor and (off_lat or off_lon)),
+                        "is_admin": not public_visitor,
                     }
                     # 网卡地址、进程号、MQTT 内部状态只对本机或持令牌者开放
                     if security.can_see_internal_info(self, ctx.admin_token):
@@ -305,19 +325,26 @@ def make_handler(ctx):
 
                 if path == "/api/stats":
                     dev = qs.get("dev", [None])[0] or None
-                    self._send_json(ctx.store.get_stats(dev=dev))
+                    stats = ctx.store.get_stats(dev=dev)
+                    if public_visitor:
+                        stats = security.mask_stats_for_public(stats, off_lat, off_lon)
+                    self._send_json(stats)
                     return
 
                 if path == "/api/recent":
                     dev = qs.get("dev", [None])[0] or None
                     limit = max(1, min(200, int(qs.get("limit", ["30"])[0])))
                     items = ctx.store.query_recent(dev=dev, limit=limit)
+                    if public_visitor:
+                        items = [security.mask_point_for_public(p, off_lat, off_lon) for p in items]
                     self._send_json({"count": len(items), "samples": items})
                     return
 
                 if path == "/api/points":
                     fp = self._parse_filter_params(qs)
                     pts = ctx.store.query_points(**fp)
+                    if public_visitor:
+                        pts = [security.mask_point_for_public(p, off_lat, off_lon) for p in pts]
                     self._send_json({"count": len(pts), "points": pts})
                     return
 
@@ -328,6 +355,8 @@ def make_handler(ctx):
                     if coord not in ("wgs84", "gcj02"):
                         coord = "wgs84"
                     pts = ctx.store.query_points(**fp)
+                    if public_visitor:
+                        pts = [security.mask_point_for_public(p, off_lat, off_lon) for p in pts]
                     cells = compute_grid(pts, cell_size_m=cell_m, coord=coord)
                     self._send_json({"count": len(cells), "cell_m": cell_m, "coord": coord, "cells": cells})
                     return
@@ -336,6 +365,8 @@ def make_handler(ctx):
                     dev = qs.get("dev", [None])[0] or None
                     limit = max(1, min(500, int(qs.get("limit", ["100"])[0])))
                     alerts = ctx.store.query_alerts(dev=dev, limit=limit)
+                    if public_visitor:
+                        alerts = [security.mask_alert_for_public(a, off_lat, off_lon) for a in alerts]
                     self._send_json({"count": len(alerts), "alerts": alerts})
                     return
 
@@ -365,7 +396,7 @@ def make_handler(ctx):
             parsed = urlparse(self.path)
             path = parsed.path
 
-            if path in ("/api/ingest", "/api/simulate", "/api/clear") and not self._require_access(write=True):
+            if path in ("/api/ingest", "/api/simulate", "/api/clear") and not self._require_access(write=True, path=path):
                 return
 
             if path == "/api/ingest":
@@ -461,9 +492,11 @@ def create_server(
     mqtt_user=None,
     mqtt_password=None,
     public_origin=None,
+    public_readonly=False,
+    public_offset=(0.0, 0.0),
 ):
     store = ProbeStore(db_path, rsrp_alert_dbm=rsrp_alert_dbm, alert_consecutive_n=alert_consecutive_n)
-    ctx = ProbeServerContext(store=store, mqtt_topic=mqtt_topic, host=host, port=port, public_host=public_host, https_url=https_url, admin_token=admin_token, public_origin=public_origin)
+    ctx = ProbeServerContext(store=store, mqtt_topic=mqtt_topic, host=host, port=port, public_host=public_host, https_url=https_url, admin_token=admin_token, public_origin=public_origin, public_readonly=public_readonly, public_offset=public_offset)
 
     if enable_mqtt:
         client = MQTTLiteClient(
@@ -527,8 +560,12 @@ def main():
         parser.error("UNIKNECT_REQUIRE_TOKEN=1 需要配置管理令牌")
     mqtt_user, mqtt_password = security.load_mqtt_credentials(args.mqtt_user, args.mqtt_password)
     public_origin = os.environ.get("UNIKNECT_PUBLIC_ORIGIN") or None
-    if public_origin and not security._origin(public_origin):
-        parser.error("UNIKNECT_PUBLIC_ORIGIN 必须是完整的 http(s) origin，例如 https://probe.example.com")
+    if public_origin and security.parse_allowed_origins(public_origin) is None:
+        parser.error("UNIKNECT_PUBLIC_ORIGIN 必须是完整的 http(s) origin（多个可用逗号分隔），例如 https://probe.example.com")
+    try:
+        public_readonly, public_offset = security.load_public_readonly_config(admin_token)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     try:
         httpd, ctx = create_server(
@@ -545,6 +582,8 @@ def main():
             mqtt_user=mqtt_user,
             mqtt_password=mqtt_password,
             public_origin=public_origin,
+            public_readonly=public_readonly,
+            public_offset=public_offset,
         )
     except OSError as e:
         if e.errno == errno.EADDRINUSE:
@@ -558,7 +597,10 @@ def main():
 
     print(f"=== 基站信号巡检后端启动（监听 {args.host}:{ctx.port}）===")
     if admin_token:
-        print("[SEC] 已启用管理令牌：所有 API 需携带 X-Admin-Token")
+        if public_readonly:
+            print(f"[SEC] 已启用分级鉴权：公开访客只读脱敏展示（位置偏移已启用={any(public_offset)}，基站ID已隐藏）；写接口与导出需 X-Admin-Token")
+        else:
+            print("[SEC] 已启用管理令牌：所有 API 需携带 X-Admin-Token")
     else:
         print("[SEC] 未设置管理令牌：API 只接受来自本机的直连请求；反向代理部署必须配置令牌")
     if args.host not in ("127.0.0.1", "localhost", "::1"):

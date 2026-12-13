@@ -2,6 +2,15 @@
 
 本文件记录项目的版本发布与关键工程改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.2.0] - 2026-12-13
+
+### 新增与安全分级
+
+- `server/security.py` 与 `server/app.py` 新增可选的公开只读展示模式（`UNIKNECT_PUBLIC_READONLY=1`）及统一坐标偏移（`UNIKNECT_PUBLIC_OFFSET_LAT` / `UNIKNECT_PUBLIC_OFFSET_LON`），默认关闭；开启时强制要求配置管理令牌，匿名访客仅可访问脱敏只读展示接口，基站标识（`cell_id`/`pci`/`earfcn`/`band`）与内部信息自动清零，导出及全部写接口继续严格 `401` 拦截。
+- `UNIKNECT_PUBLIC_ORIGIN` 支持英文逗号分隔的多源白名单配置。
+- `web/index.html` 与 `web/mobile_standalone.html` 顶栏新增公开只读提示条与「管理员解锁 / 退出管理」一键切换，避免将偏移展示坐标写入本地缓存。
+- `tests/test_api_security.py` 新增公开只读偏移、基站脱敏、多 Origin 白名单与写/导出拦截集成测试。
+
 ## [1.1.0] - 2026-12-11
 
 ### 安全与部署加固

@@ -48,7 +48,22 @@ UNIKNECT_PUBLIC_ORIGIN=https://203-0-113-10.sslip.io
 
 部署脚本会在同步文件和重启服务前检查令牌，并在重启后使用同一配置认证健康检查。如果使用 `UNIKNECT_ADMIN_TOKEN_FILE`，该文件还必须可由 `uniknect-probe` 服务账号读取；不要把凭据加入命令行。浏览器 MQTT 账号或密码只能通过 `wss://` 发送，地址中不得包含账号密码。
 
-所有 API 包括健康、统计、轨迹、告警和导出都需要令牌；网页访问 HTTPS 地址后输入令牌，令牌保存在当前标签页。其他客户端用 `X-Admin-Token` 或 Bearer 请求头，不要把令牌放在 URL 中。浏览器请求的 Origin 必须与配置一致；通过不同域名访问时须调整配置。修改令牌会使旧标签页失效。此方案使用共享管理员令牌，没有用户级权限、速率限制或令牌撤销列表；它不保护 MQTT、公共静态页面、本机用户或已经获得令牌的脚本。地图第三方资源和 MQTT 也需要独立审查。
+所有 API 默认（包括健康、统计、轨迹、告警和导出）都需要令牌；网页访问 HTTPS 地址后输入令牌，令牌保存在当前标签页。其他客户端用 `X-Admin-Token` 或 Bearer 请求头，不要把令牌放在 URL 中。浏览器请求的 Origin 必须与 `UNIKNECT_PUBLIC_ORIGIN` 一致（支持用英文逗号配置多个允许来源，例如 `https://probe.example.com,https://alt.example.com`）。修改令牌会使旧标签页失效。此方案使用共享管理员令牌，没有用户级权限、速率限制或令牌撤销列表；它不保护 MQTT、公共静态页面、本机用户或已经获得令牌的脚本。地图第三方资源和 MQTT 也需要独立审查。
+
+### 可选：公开只读展示与位置大偏移
+
+如果需要对外公开只读演示页（例如挂在技术博客或评测文档里），可以在 `/etc/uniknect/probe.env` 中额外开启公开只读展示与统一坐标偏移（必须同时配置 `UNIKNECT_ADMIN_TOKEN`，否则后端拒绝启动）：
+
+```text
+UNIKNECT_PUBLIC_READONLY=1
+UNIKNECT_PUBLIC_OFFSET_LAT=5.5
+UNIKNECT_PUBLIC_OFFSET_LON=-3.25
+```
+
+开启后服务端会自动按身份分级返回数据：
+- **匿名访客**：仅放行 `/api/health`、`/api/stats`、`/api/recent`、`/api/points`、`/api/grid`、`/api/alerts` 六个只读展示接口。所有经纬度都会叠加同一组整体偏移并重新计算 GCJ-02 坐标，同时清零 `cell_id`、`pci`、`earfcn`、`band`（避免通过基站数据库反查真实位置），隐藏 `pid`、网卡地址与 `mqtt_topic`。`/api/export.csv`、`/api/export.geojson` 及所有 `POST` 写接口仍返回 `401`。
+- **管理员**：在网页顶栏点击「管理员解锁」并在 HTTPS 下输入 `UNIKNECT_ADMIN_TOKEN` 后，即可查看未偏移的真实坐标、真实基站小区信息并执行导出或清空操作。
+- **隐私边界提示**：偏移量本身属于服务端私密配置，不要提交到公开仓库；纯粹的整体平移会保留道路轨迹的几何形状，适合定点或小范围采样展示，长距离城市路测仍建议使用模拟数据或人工脱敏路段。另外，同机暴露匿名 MQTT（如 1883 端口）会让外部绕过 Web 层直接读取原始遥测，公网展示前请务必收紧 MQTT 访问控制。
 
 ## 3. 首次部署 HTTP 服务并申请 HTTPS 证书
 
