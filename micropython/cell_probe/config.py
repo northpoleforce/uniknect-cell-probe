@@ -2,15 +2,20 @@
 
 DEVICE_ID = "probe_01"
 
-# MQTT 服务器配置（默认使用公共测试 Broker，开箱可跑；自建私有服务器请改为你的公网 IP 或域名）
+# MQTT 服务器配置（默认使用公共测试 Broker，开箱可跑；自建私有服务器建议启用 MQTTS 8883 + 证书校验 + 独立凭据）
 MQTT_BROKER = "broker.emqx.io"
 MQTT_PORT = 1883
 MQTT_USER = None
 MQTT_PASSWORD = None
+MQTT_USE_TLS = False
+MQTT_TLS_VERIFY = True
+MQTT_CA_FILE = "/flash/isrg_ca.pem"
+MQTT_CONNECT_TIMEOUT_S = 20
 MQTT_KEEPALIVE = 60
 MQTT_TOPIC = "uniknect/cell_probe/" + DEVICE_ID + "/telemetry"
 MQTT_CMD_TOPIC = "uniknect/cell_probe/" + DEVICE_ID + "/cmd"
 MQTT_STATUS_TOPIC = "uniknect/cell_probe/" + DEVICE_ID + "/status"
+ALLOW_REMOTE_CLEAR_TRIP = False
 
 # 采样周期策略（秒）
 INTERVAL_MOTION_S = 2      # 运动状态高频采样间隔
@@ -45,3 +50,9 @@ ENABLE_ENV_SENSORS = True
 ENABLE_GC_LOG = False
 PRINT_JSON_LINE = True        # 串口输出 [PROBE_JSON] 紧凑行，供 USB 串口桥接实时直灌看板
 CAPTURE_QENG_DETAIL = True    # 采样信号瞬间短暂打开 Log.DEBUG 以输出 +QENG 小区详情供串口解析
+
+# 可选本地私密覆盖配置（secrets_local.py 不入 Git，用于存放私有域名、MQTTS 8883 与设备独立凭据）
+try:
+    from secrets_local import *  # noqa: F401,F403
+except ImportError:
+    pass

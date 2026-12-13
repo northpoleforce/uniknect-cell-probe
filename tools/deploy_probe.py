@@ -281,8 +281,8 @@ def main():
     parser.add_argument("--monitor", action="store_true", help="软复位后持续打印开发板实时运行日志")
     args = parser.parse_args()
 
-    files = glob.glob(os.path.join(SRC_DIR, "*.py"))
-    # boot.py 优先，业务模块居中，main.py 最后上传确保依赖完整落盘
+    files = glob.glob(os.path.join(SRC_DIR, "*.py")) + glob.glob(os.path.join(SRC_DIR, "*.pem"))
+    # boot.py 优先，业务模块与 CA 证书居中，main.py 最后上传确保依赖完整落盘
     files.sort(
         key=lambda p: (
             2 if os.path.basename(p) == "main.py" else (0 if os.path.basename(p) == "boot.py" else 1),

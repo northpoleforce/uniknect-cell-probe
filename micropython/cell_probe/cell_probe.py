@@ -86,6 +86,31 @@ class CellProbeApp:
         except Exception as e:
             print("[CMD] parse err:", e)
 
+    def _build_tls_context(self):
+        if not getattr(config, "MQTT_USE_TLS", False):
+            return None
+        import tls
+        ctx = tls.SSLContext(tls.PROTOCOL_TLS_CLIENT)
+        if getattr(config, "MQTT_TLS_VERIFY", True):
+            ca_file = getattr(config, "MQTT_CA_FILE", "/flash/isrg_ca.pem")
+            ca_pem = None
+            for cand in (ca_file, ca_file.lstrip("/"), "isrg_ca.pem"):
+                try:
+                    with open(cand, "r") as f:
+                        ca_pem = f.read()
+                    if ca_pem and "BEGIN CERTIFICATE" in ca_pem:
+                        break
+                except Exception:
+                    continue
+            if not ca_pem or "BEGIN CERTIFICATE" not in ca_pem:
+                raise RuntimeError("TLS CA file missing: " + str(ca_file))
+            ctx.verify_mode = tls.CERT_REQUIRED
+            ctx.load_verify_locations(ca_pem)
+            del ca_pem
+        else:
+            ctx.verify_mode = tls.CERT_NONE
+        return ctx
+
     def _ensure_mqtt(self):
         if not self.net.is_connected():
             try:
@@ -96,6 +121,8 @@ class CellProbeApp:
 
         if self.mqtt is None:
             try:
+                gc.collect()
+                ssl_ctx = self._build_tls_context()
                 c = MQTTClient(
                     client_id=config.DEVICE_ID,
                     server=config.MQTT_BROKER,
@@ -103,16 +130,21 @@ class CellProbeApp:
                     user=config.MQTT_USER,
                     password=config.MQTT_PASSWORD,
                     keepalive=config.MQTT_KEEPALIVE,
+                    ssl=ssl_ctx,
                 )
                 c.set_callback(self._on_mqtt_cmd)
-                c.connect()
+                conn_timeout = getattr(config, "MQTT_CONNECT_TIMEOUT_S", 20)
+                try:
+                    c.connect(timeout=conn_timeout)
+                except TypeError:
+                    c.connect()
                 cmd_topic = getattr(config, "MQTT_CMD_TOPIC", "uniknect/cell_probe/" + config.DEVICE_ID + "/cmd")
                 try:
                     c.subscribe(cmd_topic.encode("utf-8"))
                 except Exception as se:
                     print("[MQTT] subscribe warn:", se)
                 self.mqtt = c
-                print("[MQTT] connected to", config.MQTT_BROKER)
+                print("[MQTT] connected to", config.MQTT_BROKER, "port=", config.MQTT_PORT, "tls=", bool(ssl_ctx))
                 return True
             except Exception as e:
                 print("[MQTT] connect failed:", e)
@@ -192,6 +224,9 @@ class CellProbeApp:
                 else:
                     self._publish_status("sync_empty")
             elif cmd == "clear_trip":
+                if not getattr(config, "ALLOW_REMOTE_CLEAR_TRIP", False):
+                    self._publish_status("clear_trip_disabled")
+                    continue
                 if self.trip_log is not None:
                     self.trip_log.clear()
                 self.trip_total = 0
