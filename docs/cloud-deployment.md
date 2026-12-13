@@ -1,58 +1,119 @@
-# 自建云服务器与 HTTPS 部署指南
+# 自建云服务器、MQTTS 8883 与 Cloudflare 藏源部署指南
 
-> **安全风险：**采样、轨迹和导出等 API 包含敏感位置数据；反向代理或远程访问必须配置管理令牌和 HTTPS。默认公共 MQTT 使用明文连接，云部署中的匿名监听也可能让他人读取或伪造数据。请只在隔离环境中使用；部署前须为 MQTT 配置认证、主题权限和加密通道。
+只在电脑上调试时，用 `./scripts/start_dashboard.sh --no-mqtt --serial` 就够了。如果要带着开发板出门、随时用手机看实时热力图，并正常调用 iOS/安卓浏览器的 GPS 定位按钮，就需要一台公网 Linux 主机配合 HTTPS 和加密认证的私有 MQTT Broker。
 
-如果只在电脑本地试跑，用 `./scripts/start_dashboard.sh` 就够了。但只要想带着板子出门、随时掏出手机看实时信号热力图，并正常调用手机的 GPS 定位按钮，就需要一台公网 Linux 主机配好 HTTPS 和私有 MQTT Broker。
+本文中的 `203.0.113.10`、`probe.example.com` 和 `mqtt-ingest.example.com` 均为 RFC 5737 / 示例占位地址，实际操作时请替换为你自己的服务器 IP 和域名。
 
-iOS Safari 和安卓 Chrome 都会拦截非 HTTPS 网页的 Geolocation 定位请求，HTTPS 页面也无法连明文 `ws://`。因此下面这套部署方案直接把 Nginx 443 HTTPS、Mosquitto WSS 代理和 OpenFreeMap 真矢量瓦片 7 天本地缓存一次性配齐。
-
-文中的 `203.0.113.10` 和 `203-0-113-10.sslip.io` 均为文档示例地址，实操时替换成你自己的公网 IP 或域名。
-
-## 1. 准备工作
+## 1. 准备工作与云防火墙规划
 
 1. 一台公网 Linux VPS（Debian 12/13 或 Ubuntu 22.04/24.04，1 核 1 GB 内存即够用）。
-2. 云厂商安全组放行端口：
-   - `22`（SSH 运维）
-   - `80`（HTTP 自动跳转 HTTPS 与 Let's Encrypt 证书续签验证）
-   - `443`（HTTPS 看板与 WSS `/mqtt`）
-   - MQTT 端口仅向经过授权的设备网络开放；不要将匿名或明文监听直接暴露到公网。
-3. 本机已配置到服务器的免密 SSH 登录（例如在 `~/.ssh/config` 中配置别名 `my-vps`）：
+2. 云厂商防火墙仅放行必要端口，关闭一切冗余端口：
+   - `22`（SSH 运维，建议禁用密码登录、仅允许公钥，并启用 `fail2ban`）
+   - `80`（仅用于 HTTP 301 跳转 HTTPS 与 ACME 证书验证）
+   - `443`（HTTPS 看板与 `/vec-ofm/` 矢量瓦片缓存）
+   - `8883`（MQTTS TLS 1.2/1.3 加密上报；**不要把明文 1883 或匿名 WebSocket 暴露到公网**）
+3. 准备两个独立的域名记录：
+   - Web 看板域名：`probe.example.com`（若后续套 Cloudflare 藏源，开启代理小黄云）
+   - 4G 设备 MQTTS 专用子域：建议使用高随机不可猜名称，如 `mqtt-ingest.example.com`（**保持仅 DNS 直连，不走 HTTP 代理**，确保 4G 模组连 `8883` 不中断）
+4. 本机配好免密 SSH 登录别名（例如 `~/.ssh/config` 中配置 `my-vps`）。
 
-```bash
-ssh-copy-id root@203.0.113.10
-```
+## 2. 安装基础组件与配置 MQTTS 8883 双密码隔离
 
-如果手头没有已备案域名，可以直接用免配置的通配域名服务 `sslip.io`：把公网 IP 里的点换成短横线，比如 `203.0.113.10` 对应 `203-0-113-10.sslip.io`，它会自动解析回你的服务器 IP，且支持 Let's Encrypt 免费签发正式证书。
-
-## 2. 服务器端安装基础组件
-
-SSH 登录到云服务器后，安装 Python、Nginx、Mosquitto 和 Certbot：
+SSH 登录云服务器后安装基础组件：
 
 ```bash
 apt update
-apt install -y python3 nginx mosquitto certbot
+apt install -y python3 nginx mosquitto certbot fail2ban unattended-upgrades
 ```
 
-为 MQTT 配置独立设备凭据、主题 ACL 和加密传输，浏览器访问也需要鉴权。现有设备端和部署脚本尚未提供经过验证的完整加密方案，不应直接接入公网；在完成适配和端到端验证前，仅在隔离测试网络使用模拟数据。不要运行尚未完成审查的 `scripts/harden_mosquitto.sh`。
+### 2.1 为设备域名和看板域名签发 Let's Encrypt 证书
 
-## API 令牌与反向代理配置
+```bash
+mkdir -p /var/www/html
+certbot certonly --webroot -w /var/www/html -d probe.example.com --non-interactive --agree-tos -m you@example.com
+certbot certonly --webroot -w /var/www/html -d mqtt-ingest.example.com --non-interactive --agree-tos -m you@example.com
+```
 
-在服务器以 root 身份先创建 `/etc/uniknect/probe.env`（systemd 读取；不要提交或分享），将示例值替换为用 `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` 生成的随机值：
+将设备子域的证书复制到 Mosquitto 专用目录，并创建 Certbot 续签 hook（`/etc/letsencrypt/renewal-hooks/deploy/01-mosquitto-probe-tls.sh`）以便 90 天自动续签后重载：
+
+```bash
+install -d -o mosquitto -g mosquitto -m 750 /etc/mosquitto/certs
+cp /etc/letsencrypt/live/mqtt-ingest.example.com/fullchain.pem /etc/mosquitto/certs/fullchain.pem
+cp /etc/letsencrypt/live/mqtt-ingest.example.com/privkey.pem /etc/mosquitto/certs/privkey.pem
+chown mosquitto:mosquitto /etc/mosquitto/certs/*
+chmod 644 /etc/mosquitto/certs/fullchain.pem
+chmod 600 /etc/mosquitto/certs/privkey.pem
+```
+
+### 2.2 拆分公网设备密码与本机后端密码，配置最小主题 ACL
+
+使用两个独立密码文件把公网 `8883` 与本机回环 `1884` 彻底隔开：公网 `8883` 只允许设备账号登录，本机 `1884` 只允许汇聚后端登录，互不越界。
+
+```bash
+# 分别生成设备账号 probe_01 与后端账号 probe_srv 的随机密码
+mosquitto_passwd -c /etc/mosquitto/passwd_public probe_01
+mosquitto_passwd -c /etc/mosquitto/passwd_local probe_srv
+chown mosquitto:mosquitto /etc/mosquitto/passwd_public /etc/mosquitto/passwd_local
+chmod 600 /etc/mosquitto/passwd_public /etc/mosquitto/passwd_local
+```
+
+写入 `/etc/mosquitto/acl`（`chmod 600`，属主 `mosquitto:mosquitto`）：
 
 ```text
-UNIKNECT_ADMIN_TOKEN=替换为生成的随机令牌
-UNIKNECT_PUBLIC_ORIGIN=https://203-0-113-10.sslip.io
+user probe_01
+topic write uniknect/cell_probe/probe_01/telemetry
+topic write uniknect/cell_probe/probe_01/status
+topic read uniknect/cell_probe/probe_01/cmd
+
+user probe_srv
+topic read uniknect/cell_probe/+/telemetry
+topic read uniknect/cell_probe/+/status
 ```
 
-执行 `chmod 600 /etc/uniknect/probe.env`，确保 URL 为浏览器使用的准确 scheme、主机和端口，不带路径或末尾斜杠。每次更改后重启服务。部署脚本启用 `UNIKNECT_REQUIRE_TOKEN=1`，缺少令牌时后端拒绝启动；通过其他方式部署反代时也应设置此项，并且只允许代理访问后端端口。不要依赖代理头判定客户端身份，也不要用 HTTP 传输真实令牌或数据。初次申请证书的 HTTP 阶段只用于 ACME，不要登录或传输敏感数据。
+写入 `/etc/mosquitto/conf.d/quectel-probe.conf` 并重启 Mosquitto：
 
-部署脚本会在同步文件和重启服务前检查令牌，并在重启后使用同一配置认证健康检查。如果使用 `UNIKNECT_ADMIN_TOKEN_FILE`，该文件还必须可由 `uniknect-probe` 服务账号读取；不要把凭据加入命令行。浏览器 MQTT 账号或密码只能通过 `wss://` 发送，地址中不得包含账号密码。
+```text
+per_listener_settings true
+connection_messages true
+log_timestamp true
 
-所有 API 默认（包括健康、统计、轨迹、告警和导出）都需要令牌；网页访问 HTTPS 地址后输入令牌，令牌保存在当前标签页。其他客户端用 `X-Admin-Token` 或 Bearer 请求头，不要把令牌放在 URL 中。浏览器请求的 Origin 必须与 `UNIKNECT_PUBLIC_ORIGIN` 一致（支持用英文逗号配置多个允许来源，例如 `https://probe.example.com,https://alt.example.com`）。修改令牌会使旧标签页失效。此方案使用共享管理员令牌，没有用户级权限、速率限制或令牌撤销列表；它不保护 MQTT、公共静态页面、本机用户或已经获得令牌的脚本。地图第三方资源和 MQTT 也需要独立审查。
+# 公网唯一入口：MQTTS TLS 1.2/1.3 + 仅设备账号 + 最小主题 ACL
+listener 8883 0.0.0.0
+cafile /etc/ssl/certs/ca-certificates.crt
+certfile /etc/mosquitto/certs/fullchain.pem
+keyfile /etc/mosquitto/certs/privkey.pem
+tls_version tlsv1.2
+allow_anonymous false
+password_file /etc/mosquitto/passwd_public
+acl_file /etc/mosquitto/acl
+max_connections 64
+message_size_limit 16384
+max_inflight_messages 20
 
-### 可选：公开只读展示与位置大偏移
+# 本机探针后端专属认证回环口
+listener 1884 127.0.0.1
+allow_anonymous false
+password_file /etc/mosquitto/passwd_local
+acl_file /etc/mosquitto/acl
+```
 
-如果需要对外公开只读演示页（例如挂在技术博客或评测文档里），可以在 `/etc/uniknect/probe.env` 中额外开启公开只读展示与统一坐标偏移（必须同时配置 `UNIKNECT_ADMIN_TOKEN`，否则后端拒绝启动）：
+## 3. 配置后端环境文件（令牌、MQTT 凭据与可选公开大偏移）
+
+在云服务器上以 root 身份创建 `/etc/uniknect/probe.env`（`chmod 600`，不要提交或分享），管理令牌建议用 `python3 -c 'import secrets; print(secrets.token_urlsafe(32))'` 生成：
+
+```text
+UNIKNECT_ADMIN_TOKEN=替换为生成的32字节随机令牌
+UNIKNECT_REQUIRE_TOKEN=1
+UNIKNECT_PUBLIC_ORIGIN=https://probe.example.com
+UNIKNECT_MQTT_USER=probe_srv
+UNIKNECT_MQTT_PASSWORD=替换为上面生成的probe_srv密码
+```
+
+`UNIKNECT_PUBLIC_ORIGIN` 支持用英文逗号列出多个允许的严格 `http(s)` 来源（不含路径与末尾斜杠）。
+
+### 可选：开启公开只读展示与统一坐标大偏移
+
+如果想把看板链接放到技术文章或个人主页上供读者体验，可以在 `/etc/uniknect/probe.env` 中追加以下三行（必须同时配置 `UNIKNECT_ADMIN_TOKEN`，否则后端拒绝启动）：
 
 ```text
 UNIKNECT_PUBLIC_READONLY=1
@@ -60,94 +121,62 @@ UNIKNECT_PUBLIC_OFFSET_LAT=5.5
 UNIKNECT_PUBLIC_OFFSET_LON=-3.25
 ```
 
-开启后服务端会自动按身份分级返回数据：
-- **匿名访客**：仅放行 `/api/health`、`/api/stats`、`/api/recent`、`/api/points`、`/api/grid`、`/api/alerts` 六个只读展示接口。所有经纬度都会叠加同一组整体偏移并重新计算 GCJ-02 坐标，同时清零 `cell_id`、`pci`、`earfcn`、`band`（避免通过基站数据库反查真实位置），隐藏 `pid`、网卡地址与 `mqtt_topic`。`/api/export.csv`、`/api/export.geojson` 及所有 `POST` 写接口仍返回 `401`。
-- **管理员**：在网页顶栏点击「管理员解锁」并在 HTTPS 下输入 `UNIKNECT_ADMIN_TOKEN` 后，即可查看未偏移的真实坐标、真实基站小区信息并执行导出或清空操作。
-- **隐私边界提示**：偏移量本身属于服务端私密配置，不要提交到公开仓库；纯粹的整体平移会保留道路轨迹的几何形状，适合定点或小范围采样展示，长距离城市路测仍建议使用模拟数据或人工脱敏路段。另外，同机暴露匿名 MQTT（如 1883 端口）会让外部绕过 Web 层直接读取原始遥测，公网展示前请务必收紧 MQTT 访问控制。
+开启后服务端自动按身份返回不同数据：
+- **匿名访客**：仅放行 `/api/health`、`/api/stats`、`/api/recent`、`/api/points`、`/api/grid`、`/api/alerts` 六个只读展示接口。所有 WGS-84 经纬度会叠加统一偏移并重算 GCJ-02 坐标，基站标识（`cell_id`、`pci`、`earfcn`、`band`）全部清零，同时隐藏 `pid`、网卡地址与 `mqtt_topic`。`/api/export.csv`、`/api/export.geojson` 及一切 `POST` 写接口仍返回 `401`。
+- **管理员**：点击网页顶栏「管理员解锁」并在 HTTPS 下输入令牌，即可在当前标签页切回未偏移的真实坐标、查看基站详情并执行导出或清空操作。
+- **隐私边界**：生产环境偏移常数等同于位置密钥，绝不要写进公开仓库或文档；纯平移会保留长距离道路折线的几何形状，因此外带长距离路测用于公开演示时，建议避开私密住宅或办公楼门口，在公园或公开道路起止。
 
-## 3. 首次部署 HTTP 服务并申请 HTTPS 证书
+## 4. 一键部署后端、低权限沙箱与 Nginx
 
-先在本地电脑执行一次一键部署脚本（此时服务器上还没有证书，脚本会自动以 HTTP 80 端口启动服务）：
+在本地电脑执行一键部署脚本（通过 `PROBE_MQTT_PORT=1884` 指向认证回环口）：
 
 ```bash
-./scripts/deploy_cloud.sh my-vps 203.0.113.10 203-0-113-10.sslip.io
+PROBE_MQTT_PORT=1884 ./scripts/deploy_cloud.sh my-vps 203.0.113.10 probe.example.com
 ```
 
-脚本会完成以下操作：
-- 重新打包最新的 `web/mobile_standalone.html`
+脚本会自动完成：
+- 重新构建并校验 `web/mobile_standalone.html`
+- 部署前验证 `/etc/uniknect/probe.env` 中的令牌有效且无非法换行
 - 通过 `rsync` 同步 `server/`、`web/` 与 `micropython/cell_probe/geo.py` 到 `/opt/quectel-probe`
-- 写入 `systemd` 服务 `quectel-probe.service`（开机自启，数据库持久化在 `/opt/quectel-probe/data/probe_data.db`）
-- 写入 Nginx 配置并重载服务
+- 以低权限无登录账号 `uniknect-probe` 托管 `quectel-probe.service`，仅绑定 `127.0.0.1:8088`，启用 `UMask=0077`、`CapabilityBoundingSet=`、`PrivateUsers=yes`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter=@system-service` 等全套 systemd 沙箱
+- 写入加固版 Nginx 配置：裸 IP 与未知 SNI 在 443 直接 `ssl_reject_handshake on;`、80 返回 `444`；关闭 `/mqtt` 匿名 WebSocket；`/vendor/` 30 天强缓存；`/vec-ofm/` 矢量瓦片 7 天磁盘缓存且收紧单域 CORS 防第三方盗刷；附带接口速率限制与 1 年 HSTS
 
-接着在云服务器上用 Certbot 申请免费 Let's Encrypt 证书：
+## 5. 可选进阶：前置 Cloudflare 藏源、WAF 与源站 mTLS 防绕过
 
-```bash
-mkdir -p /var/www/html
-certbot certonly --webroot -w /var/www/html \
-  -d 203-0-113-10.sslip.io \
-  --non-interactive --agree-tos -m you@example.com
-```
+如果希望进一步隐藏服务器源站 IP、获得免费无限量 L3/L4/L7 抗 DDoS 与边缘 WAF，可以把域名 NS 托管到 Cloudflare Free，并做好以下配置：
 
-证书签发成功后，回到本地再跑一遍同样的部署命令：
+1. **DNS 代理分离**：`probe.example.com` 开启小黄云（Proxied）；开发板专用 `mqtt-ingest.example.com` 保持灰云（DNS Only）。
+2. **Cloudflare 边缘安全**：SSL/TLS 选 `Full (strict)`，打开 `Always Use HTTPS`、`Min TLS 1.2`、`TLS 1.3`、`HSTS`、**`Authenticated Origin Pulls`（区域托管级 `tls_client_auth = on`）** 与 **DNSSEC**，按需配置边缘自定义 WAF（拦截 `/.env`、`/.git`、路径遍历、异常 HTTP 方法与隔离路径）和边缘 Rate Limiting。
+3. **源站 Nginx 强制 mTLS 锁源（防绕过 CDN 直打源站 IP）**：
+   - 下载官方 `https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem` 放到 `/etc/nginx/certs/cloudflare-origin-pull-ca.pem`；
+   - 在 `probe.example.com` 的 443 块中加入 `ssl_client_certificate /etc/nginx/certs/cloudflare-origin-pull-ca.pem;`、`ssl_verify_client on;` 与 `ssl_verify_depth 2;`（Debian 13 + OpenSSL 3.5 请保持现代 AEAD `ssl_ciphers` 并设 `ssl_prefer_server_ciphers off; ssl_session_tickets off;`）；
+   - 将 Cloudflare 官方 IPv4/IPv6 CIDR 写入 `/etc/nginx/conf.d/00-cloudflare-realip.conf`（`real_ip_header CF-Connecting-IP; real_ip_recursive on;`），确保限流与日志还原真实访客 IP，并把 Cloudflare 网段加入 `fail2ban` 的 `ignoreip` 白名单避免误封节点。
 
-```bash
-./scripts/deploy_cloud.sh my-vps 203.0.113.10 203-0-113-10.sslip.io
-```
+## 6. 配置开发板直连 MQTTS 8883
 
-脚本检测到 `/etc/letsencrypt/live/<domain>/fullchain.pem` 已存在，就会自动切换到完整的 HTTPS 配置：
-- 80 端口保留 `/.well-known/acme-challenge/` 供自动续签，其余请求 302 跳转 HTTPS
-- 443 端口开启 TLS 1.2/1.3、HTTP/2 与 Gzip 压缩
-- `/vendor/` 开启 30 天强缓存
-- `/vec-ofm/` 反向代理 OpenFreeMap 真矢量瓦片并做 7 天磁盘缓存（`/var/cache/nginx/ofm`），同时改写样式 JSON 里的瓦片源地址，确保国内网络放大到 Z22 依然秒开
-- `/mqtt` 升级 WebSocket 反代到 `127.0.0.1:8083`
-
-## 4. 把开发板指向你的云服务器
-
-打开 [micropython/cell_probe/config.py](../micropython/cell_probe/config.py)，修改 Broker 地址：
-
-```python
-MQTT_BROKER = "203.0.113.10"
-MQTT_PORT = 1883
-```
-
-重新刷入开发板：
+把仓库中的 [micropython/cell_probe/secrets_local.example.py](../micropython/cell_probe/secrets_local.example.py) 复制为 `micropython/cell_probe/secrets_local.py`（已被 `.gitignore` 忽略），填入你的设备专属子域和 `probe_01` 密码，然后刷入开发板：
 
 ```bash
 ./scripts/flash_and_run.sh /dev/ttyACM0
 ```
 
-如果你还想让下载到手机本地的 `web/mobile_standalone.html` 默认也直连你的服务器，可以在运行 `deploy_cloud.sh` 前，把 `web/index.html` 中 `const CLOUD_HTTPS_ORIGIN = "";` 改为你的域名（例如 `"https://203-0-113-10.sslip.io"`）。
+刷机工具会把 `secrets_local.py` 和内置的 Let's Encrypt 根证书 `isrg_ca.pem`（优先匹配轻量 ECDSA `ISRG Root X2`，兼顾 `ISRG Root X1`）一并校验写入 `/flash`。
 
-## 5. 线上验收检查
-
-在本地电脑或手机验证四个关键接口：
+## 7. 线上验收与日常运维
 
 ```bash
-# 1. 检查 HTTP 自动跳转 HTTPS
-curl -I http://203.0.113.10/
+# 1. 检查公开健康状态或管理员认证接口
+curl -fsS https://probe.example.com/api/health
+curl -fsS -H "X-Admin-Token: $UNIKNECT_ADMIN_TOKEN" https://probe.example.com/api/health
 
-# 2. 检查 HTTPS 看板健康接口与 MQTT 连接状态
-curl -fsS -H "X-Admin-Token: $UNIKNECT_ADMIN_TOKEN" https://203-0-113-10.sslip.io/api/health  # 在安全环境中先设置令牌
+# 2. 检查真矢量样式代理缓存与单域 CORS
+curl -sI -A "Mozilla/5.0" https://probe.example.com/vec-ofm/styles/liberty | grep -iE "x-cache-status|access-control-allow-origin"
 
-# 3. 检查真矢量样式代理缓存（连续请求两次，第二次 X-Cache-Status 应为 HIT）
-curl -sI https://203-0-113-10.sslip.io/vec-ofm/styles/liberty | grep -i x-cache-status
-```
+# 3. 检查裸 IP 直扫 443 拒握手（应报错而不返回证书）
+openssl s_client -connect 203.0.113.10:443 </dev/null
 
-用手机浏览器打开 `https://203-0-113-10.sslip.io`，点击地图右上角的定位按钮，确认能正常弹出定位授权提示并在地图上定位到当前位置。
-
-## 6. 日常运维常用命令
-
-```bash
-# 查看后端运行日志
+# 4. 查看后端日志与备份数据库（使用 sqlite3 .backup 避免 WAL 锁冲突）
 ssh my-vps "journalctl -u quectel-probe -f -n 100"
-
-# 重启探针后端服务
-ssh my-vps "systemctl restart quectel-probe"
-
-# 检查证书自动续签定时器状态
-ssh my-vps "systemctl list-timers | grep certbot"
-
-# 备份云端 SQLite 数据库到本地（使用 sqlite3 .backup 避免锁冲突）
 ssh my-vps "sqlite3 /opt/quectel-probe/data/probe_data.db '.backup /tmp/probe_backup.db'"
 scp my-vps:/tmp/probe_backup.db ./probe_backup.db
 ```

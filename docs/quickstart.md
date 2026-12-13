@@ -1,6 +1,6 @@
-# 新手复现与硬件上手指南
+# 硬件上手与复现指南
 
-按顺序跟着做，就能从拆箱一路跑到网页出图。如果板子还没到手，直接跳到第 3 节先跑本地模拟看板。
+按下面顺序操作，可以从拆箱组装一路跑到网页出图。手里暂时没有硬件的话，可以直接跳到第 3 节先跑本地模拟看板，或先打开作者部署的在线只读演示站 [https://probe.northpoleforce.top](https://probe.northpoleforce.top) 看实时界面。
 
 ## 1. 物料清单（BOM）
 
@@ -8,8 +8,8 @@
 | :--- | :--- | :---: | :---: | :--- |
 | 移远 4G 物联网载板 | UniKnect Gen1 Pro（QADP-EC200UCNAA-Arduino） | 1 块 | 必需 | 集成 EC200U LTE Cat.1 模组、GNSS、eSIM、传感器与 TF 卡槽 |
 | 主控开发板 | STM32 NUCLEO-F413ZH（已刷 MicroPython 1.27 固件） | 1 块 | 必需 | 通过标准 Arduino 排针与载板直接叠插 |
-| 4G LTE 主天线 | 4G 全频段胶棒或 FPC 天线，SMA 公头（内螺内针） | 1 根 | 必需 | 接载板 `J101`，切勿空载开机发射 |
-| 无源 GNSS 定位天线 | GPS 与北斗双模无源陶瓷或吸盘天线，SMA 公头 | 1 根 | 必需 | 接载板 `J102`，尽量放窗外或户外开阔处 |
+| 4G LTE 主天线 | 4G 全频段胶棒或 FPC 天线，SMA 公头（内螺内针） | 1 根 | 必需 | 接载板 `J101`，切勿不接天线开机发射 |
+| 无源 GNSS 定位天线 | GPS 与北斗双模无源陶瓷或吸盘天线，SMA 公头 | 1 根 | 必需 | 接载板 `J102`，测试时尽量放窗外或户外开阔处 |
 | 5V 电源与供电线 | 5V/2A 及以上适配器或支持小电流常亮的充电宝 | 1 套 | 必需 | 接载板 `J201`（DC005）或 `J403`（Type-C），严禁接入 9V 或 12V 电源 |
 | Micro-USB 数据线 | 带数据传输功能的标准线缆 | 1 根 | 必需 | 接 NUCLEO 顶部的 `CN1`，用于烧录代码和看日志 |
 | 流量卡 | 板载内置 eSIM，或普通 4G Nano SIM 卡 | 1 张 | 必需 | 默认走内置 eSIM，也可切换外置卡槽 |
@@ -20,9 +20,9 @@
 
 ## 2. 硬件组装与拨码核对
 
-将 QADP 载板对准 NUCLEO-F413ZH 的 Arduino 排针垂直插紧即可，不需要飞线焊接。可选的 ST7735 屏幕叠插在最顶层（注意：V1.0 旧版载板的模组复位脚与屏幕 CS 脚同在 `D10`，刷新屏幕可能触发模组复位；V1.1 载板已将模组复位改到 `D9`）。
+将 QADP 载板对准 NUCLEO-F413ZH 的 Arduino 排针垂直插紧即可，不需要飞线焊接。可选的 ST7735 屏幕叠插在最顶层（V1.0 旧版载板的模组复位脚与屏幕 CS 脚同在 `D10`，刷屏可能触发模组复位；V1.1 载板已将模组复位改到 `D9`）。
 
-通电前先对照实物丝印检查下面 6 个拨码和跳线：
+通电前对照实物丝印核对下面 6 个拨码和跳线：
 
 | 丝印编号 | 所在位置 | 正确状态 | 作用说明 |
 | :--- | :--- | :--- | :--- |
@@ -33,7 +33,7 @@
 | `J202` | QADP 自动开机跳线 | 短接 | 上电即自动开机；不短接则每次要长按 `S204 (PWRKEY)` 2 秒以上 |
 | `JP3` | NUCLEO 供电跳线 | 保持 `3-4 (U5V)` 短接 | 允许通过 `CN1` USB 口给 STM32 主控供电 |
 
-天线连接顺序：先把 4G 主天线拧紧在 `J101`，无源 GNSS 天线拧紧在 `J102`，然后再接电源。`J103` 是辅助 Wi-Fi 扫描口，本项目不用，可以空置。
+接线顺序：先拧紧 `J101` 的 4G 主天线和 `J102` 的无源 GNSS 天线，再接电源。`J103` 是辅助 Wi-Fi 扫描口，本项目不用，可以空置。
 
 ## 3. 准备电脑环境并先试跑模拟看板
 
@@ -45,33 +45,39 @@ cd uniknect-cell-probe
 pip install -r requirements.txt
 ```
 
-先不接开发板，用内置的模拟数据跑一遍看板，确认 Python 环境和浏览器渲染正常：
+先不接开发板，用内置模拟数据跑一遍看板，确认 Python 环境和浏览器渲染正常：
 
 ```bash
 ./scripts/start_dashboard.sh --no-mqtt --sim
 ```
 
-终端会列出本机所有活跃网卡的地址（比如 `http://127.0.0.1:8088` 以及局域网 Wi-Fi IP），在浏览器打开任意一个地址，就能看到 39 个模拟采样点、网格热力图和弱覆盖告警。按 `Ctrl+C` 停止。
+终端会打印本机监听地址（默认 `http://127.0.0.1:8088`）。浏览器打开后即可看到 39 个模拟点位、网格热力图、弱覆盖告警和回放滑块。按 `Ctrl+C` 停止。
 
-## 4. 修改探针配置并刷入开发板
+## 4. 配置探针参数并刷入开发板
 
-打开 [micropython/cell_probe/config.py](../micropython/cell_probe/config.py)，按需调整前几项：
+设备端默认配置在 [micropython/cell_probe/config.py](../micropython/cell_probe/config.py)。
+
+- **本地桌面或公共测试 Broker 试跑**：修改 `DEVICE_ID`（避免与公共测试服务器上的其他设备撞名）即可；如果不走 MQTT，下一步直接用 USB 串口桥接。
+- **连接自建私有 MQTTS 8883 服务器（推荐长期使用）**：复制 [micropython/cell_probe/secrets_local.example.py](../micropython/cell_probe/secrets_local.example.py) 为同目录下的 `secrets_local.py`（已在 `.gitignore` 中排除，不会误提交到 Git），填入私有 MQTTS 域名和设备专属密码：
 
 ```python
-DEVICE_ID = "probe_01"          # 多台设备同时测时改成不同编号
-MQTT_BROKER = "broker.emqx.io"  # 默认公共测试 Broker；自建服务器请填你的公网 IP 或域名
-MQTT_PORT = 1883
+MQTT_BROKER = "mqtt-ingest.example.com"
+MQTT_PORT = 8883
+MQTT_USE_TLS = True
+MQTT_TLS_VERIFY = True
+MQTT_CA_FILE = "/flash/isrg_ca.pem"
+MQTT_USER = "probe_01"
+MQTT_PASSWORD = "replace-with-strong-random-password"
+ALLOW_REMOTE_CLEAR_TRIP = False
 ```
 
-建议把 `DEVICE_ID` 改成不容易和别人撞名的字符串（比如 `probe_home_01`），因为默认走的是公共测试 Broker `broker.emqx.io`。如果你不想用公共 Broker，可以直接看 [cloud-deployment.md](cloud-deployment.md) 搭自己的私有 Mosquitto，或者在下一步先走 USB 串口模式。
-
-把开发板 `J201` 或 `J403` 接上 5V/2A 电源，再把 NUCLEO 顶部的 `CN1` 用 Micro-USB 连到电脑。在 Linux 上确认串口出现：
+给载板 `J201` 或 `J403` 接上 5V/2A 电源，再用 Micro-USB 线把 NUCLEO 顶部 `CN1` 连到电脑。在 Linux 上确认串口出现：
 
 ```bash
 ls -l /dev/ttyACM*
 ```
 
-如果普通用户没有串口读写权限，一次性把自己加进 `dialout` 组（重新登录后生效），或者让刷机脚本自动用 `setfacl` 临时授权：
+如果普通用户缺少串口读写权限，可以把当前用户加进 `dialout` 组（重新登录后生效），或者直接由刷机脚本调用 `setfacl` 临时授权：
 
 ```bash
 sudo usermod -aG dialout "$USER"
@@ -83,58 +89,61 @@ sudo usermod -aG dialout "$USER"
 ./scripts/flash_and_run.sh /dev/ttyACM0
 ```
 
-脚本会通过 ST-LINK 虚拟串口自动切入 Raw REPL，按 128 字节分片把 `micropython/cell_probe/` 下的 7 个文件写进 `/flash`，逐个核对 CRC32，然后软复位进入实时日志监控。
+脚本会自动切入 Raw REPL，分片上传 `micropython/cell_probe/` 下的全部业务 `.py` 文件、根证书 `isrg_ca.pem` 以及本地 `secrets_local.py`（自动跳过 `*.example.py` 模板），逐个核对 CRC32，然后软复位进入实时日志监控。
 
-如果提示等待手动复位，按一下 NUCLEO 板上的黑色 `RESET (B2)` 键即可。看到类似下面这行串口日志，就说明开发板已经开始正常采样了：
+如果提示等待手动复位，按一下 NUCLEO 板上的黑色 `RESET (B2)` 键即可。看到类似输出说明采样与发布正常：
 
 ```text
-[PROBE_JSON] {"dev":"probe_01","seq":1,"rsrp":-91,"sinr":14.5,"csq":16,"fix":"NONE","sat":0,"temp":30.2,"humi":62.1}
+[MQTT] connected to mqtt-ingest.example.com port= 8883 tls= True
+[PROBE] #1 rsrp=-90 sinr=14.0 csq=16 fix=3D sat=10 mot=0 pub=True q=0B trip=312B alert=False
 ```
 
-状态灯含义：绿灯表示 4G 在线，蓝灯表示 GNSS 拿到有效定位，红灯表示触发弱覆盖告警或正处于断网本地缓存状态。短按蓝色用户键 `B1 (PC13)` 可以立刻强制采样一次。
+指示灯含义：绿灯常亮表示 4G 在线，蓝灯表示 GNSS 拿到有效定位，红灯表示触发弱覆盖告警或正处于断网本地缓存状态。短按蓝色用户键 `B1 (PC13)` 可立即触发一次采样。
 
 ## 5. 启动实时看板
 
-按当前网络环境二选一：
+按当前网络环境选择：
 
-### 方式 A：USB 串口桥接（不依赖电脑外网 1883 端口）
+### 方式 A：USB 串口桥接（本地调试最稳妥）
 
-很多公司或校园网会封掉 TCP 1883 端口，这时电脑端收不到公网 MQTT，最稳的做法是直接从 USB 串口读取 `[PROBE_JSON]` 行送给本地后端：
+很多公司或校园网会拦截出站 MQTT 端口，最稳的做法是通过 USB 串口把 `[PROBE_JSON]` 行与 `+QENG` 小区信息直接转发给本地后端：
 
 ```bash
 ./scripts/start_dashboard.sh --no-mqtt --serial
 ```
 
-该模式会自动清理旧的仿真设备 `sim_probe_01`，避免和真实设备所在城市混淆。如果想同时保留仿真点，加上 `--keep-sim`。
+该模式会自动清理旧的仿真设备 `sim_probe_01`，避免和真实设备所在城市混淆。如果想同时保留仿真点，追加 `--keep-sim`。
 
-### 方式 B：通过 MQTT 远程接收 4G 上报
+### 方式 B：订阅私有或公共 MQTT Broker
 
-电脑网络能直连 1883 端口时，去掉 `--no-mqtt` 即可订阅对应 Broker：
+当本机可以连通目标 Broker 时，去掉 `--no-mqtt`：
 
 ```bash
-# 使用默认公共测试 Broker
+# 使用默认公共测试 Broker（仅限非敏感测试数据）
 ./scripts/start_dashboard.sh --broker broker.emqx.io
 
-# 或者订阅你自建的私有 Broker
-./scripts/start_dashboard.sh --broker your-server-ip
+# 或者通过环境变量提供私有 Broker 凭据
+export UNIKNECT_MQTT_USER="probe_srv"
+export UNIKNECT_MQTT_PASSWORD="your-server-mqtt-password"
+./scripts/start_dashboard.sh --broker 127.0.0.1 --mqtt-port 1884
 ```
 
-如果要拔掉电脑带出门，直接看 [portable-field-guide.md](portable-field-guide.md)。
+拔掉电脑带出门使用请看 [portable-field-guide.md](portable-field-guide.md)；公网长期在线与安全加固请看 [cloud-deployment.md](cloud-deployment.md)。
 
 ## 6. 跑一遍全量验收
 
-无论你是刚部署完环境，还是改了参数想确认没改坏，都可以跑一键验收：
+改完配置或代码后，运行一键验收脚本确认没有引入回归：
 
 ```bash
 ./scripts/verify_acceptance.sh
 ```
 
-脚本会依次执行 Python 语法检查、网页内联 JS 语法检查、10 个 `pytest` 单元测试与端到端用例，以及一次临时后端全接口写入和导出验证。全部显示 PASS 即说明环境无误。
+脚本会依次检查 Python、Shell、前端内联 JS 语法，运行 39 项单元测试与安全集成测试，并拉起临时后端完成全接口写入和导出闭环验证。
 
-Windows 用户如果不用 WSL，也可以直接调用底层 Python 脚本，把串口号换成设备管理器里的 `COMx`：
+Windows 环境若不使用 WSL，可以直接调用底层 Python 脚本（将 `COM3` 换为设备管理器中的实际端口）：
 
 ```powershell
 python tools\deploy_probe.py --port COM3 --reboot --monitor
-python server\app.py --host 0.0.0.0 --port 8088 --no-mqtt
+python server\app.py --host 127.0.0.1 --port 8088 --no-mqtt
 python tools\serial_bridge.py --port COM3 --url http://127.0.0.1:8088/api/ingest
 ```

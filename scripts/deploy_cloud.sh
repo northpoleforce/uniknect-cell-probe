@@ -105,10 +105,12 @@ HTTPS_ARG=""
 if [ "$HAS_CERT" -eq 1 ]; then
   HTTPS_ARG="--https-url https://${HTTPS_DOMAIN}"
 fi
+MQTT_LOCAL_PORT="${PROBE_MQTT_PORT:-1883}"
 
 # 专用低权限账号运行后端，数据目录之外只读
 id -u uniknect-probe >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin uniknect-probe
 mkdir -p "${REMOTE_DIR}/data" /etc/uniknect
+chown -R root:root "${REMOTE_DIR}/server" "${REMOTE_DIR}/web" "${REMOTE_DIR}/micropython"
 chown -R uniknect-probe:uniknect-probe "${REMOTE_DIR}/data"
 chmod 750 "${REMOTE_DIR}/data"
 # 令牌与 MQTT 凭据由 systemd 从环境文件加载，不写进命令行。
@@ -126,17 +128,35 @@ Group=uniknect-probe
 WorkingDirectory=${REMOTE_DIR}/server
 EnvironmentFile=-/etc/uniknect/probe.env
 Environment=UNIKNECT_REQUIRE_TOKEN=1
-ExecStart=/usr/bin/python3 -u ${REMOTE_DIR}/server/app.py --host 127.0.0.1 --port 8088 --broker 127.0.0.1 --mqtt-port 1883 --db ${REMOTE_DIR}/data/probe_data.db --public-host ${PUBLIC_IP} ${HTTPS_ARG}
+ExecStart=/usr/bin/python3 -u ${REMOTE_DIR}/server/app.py --host 127.0.0.1 --port 8088 --broker 127.0.0.1 --mqtt-port ${MQTT_LOCAL_PORT} --db ${REMOTE_DIR}/data/probe_data.db --public-host ${HTTPS_DOMAIN} ${HTTPS_ARG}
 Restart=always
 RestartSec=3
+UMask=0077
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
+PrivateUsers=yes
 ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @clock @cpu-emulation @debug @module @obsolete @raw-io
 ReadWritePaths=${REMOTE_DIR}/data
 StandardOutput=journal
 StandardError=journal
@@ -161,42 +181,70 @@ EOF
 if [ "$HAS_CERT" -eq 1 ]; then
 cat >/etc/nginx/sites-available/quectel-probe <<EOF
 proxy_cache_path /var/cache/nginx/ofm levels=1:2 keys_zone=ofm_cache:32m max_size=512m inactive=7d use_temp_path=off;
-limit_req_zone \$binary_remote_addr zone=uniknect_probe_api:10m rate=20r/s;
+limit_req_zone \$binary_remote_addr zone=uniknect_probe_api:10m rate=10r/s;
+limit_req_zone \$binary_remote_addr zone=uniknect_probe_tile:10m rate=30r/s;
 limit_conn_zone \$binary_remote_addr zone=uniknect_probe_conn:10m;
 
+# 兜底黑洞：直接访问裸 IP 或未知 Host/SNI 时静默丢弃，避免证书与业务探测
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
-    server_name _ ${HTTPS_DOMAIN};
+    server_name _;
 
-    location /.well-known/acme-challenge/ {
+    location ^~ /.well-known/acme-challenge/ {
         root /var/www/html;
     }
 
     location / {
-        return 302 https://${HTTPS_DOMAIN}\$request_uri;
+        return 444;
     }
 }
 
 server {
     listen 443 ssl default_server;
     listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${HTTPS_DOMAIN};
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location / {
+        return 301 https://${HTTPS_DOMAIN}\$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
     http2 on;
-    server_name ${HTTPS_DOMAIN} _;
+    server_name ${HTTPS_DOMAIN};
 
     ssl_certificate ${CERT_DIR}/fullchain.pem;
     ssl_certificate_key ${CERT_DIR}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_prefer_server_ciphers on;
+    ssl_prefer_server_ciphers off;
+    ssl_session_tickets off;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 1d;
     include /etc/nginx/snippets/uniknect-probe-security.conf;
-    add_header Strict-Transport-Security "max-age=15552000" always;
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
     client_max_body_size 1m;
-    client_body_timeout 15s;
-    client_header_timeout 15s;
-    limit_conn uniknect_probe_conn 40;
+    client_body_timeout 10s;
+    client_header_timeout 10s;
+    send_timeout 15s;
+    limit_conn uniknect_probe_conn 30;
+    limit_req_status 429;
+    limit_conn_status 429;
     gzip on;
     gzip_comp_level 6;
     gzip_min_length 512;
@@ -204,14 +252,26 @@ server {
     gzip_vary on;
     gzip_types text/plain text/css application/javascript text/javascript application/json application/geo+json application/x-protobuf application/octet-stream image/svg+xml;
 
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    # 默认不对外暴露 WebSocket MQTT，避免绕过 HTTP 鉴权
+    location ^~ /mqtt {
+        return 404;
+    }
+
     location /vendor/ {
         alias ${REMOTE_DIR}/web/vendor/;
         expires 30d;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options "nosniff" always;
         add_header Cache-Control "public, immutable";
     }
 
-    # 真矢量瓦片(OpenFreeMap) 反向代理与 7 天磁盘缓存（Z22 无损矢量放大）
+    # 真矢量瓦片(OpenFreeMap) 反向代理与 7 天磁盘缓存（仅限同源读取，防第三方盗链）
     location /vec-ofm/ {
+        limit_req zone=uniknect_probe_tile burst=60 nodelay;
         proxy_pass https://tiles.openfreemap.org/;
         proxy_ssl_server_name on;
         proxy_set_header Host tiles.openfreemap.org;
@@ -224,22 +284,14 @@ server {
         sub_filter_types application/json text/plain;
         sub_filter "https://tiles.openfreemap.org" "\$scheme://\$host/vec-ofm";
         proxy_hide_header Access-Control-Allow-Origin;
-        add_header Access-Control-Allow-Origin "*" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Access-Control-Allow-Origin "https://${HTTPS_DOMAIN}" always;
         add_header X-Cache-Status \$upstream_cache_status;
         expires 7d;
     }
 
-    location /mqtt {
-        proxy_pass http://127.0.0.1:8083;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_read_timeout 3600s;
-    }
-
     location / {
-        limit_req zone=uniknect_probe_api burst=40 nodelay;
+        limit_req zone=uniknect_probe_api burst=25 nodelay;
         proxy_pass http://127.0.0.1:8088;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -251,7 +303,7 @@ server {
 EOF
 else
 cat >/etc/nginx/sites-available/quectel-probe <<EOF
-limit_req_zone \$binary_remote_addr zone=uniknect_probe_api:10m rate=20r/s;
+limit_req_zone \$binary_remote_addr zone=uniknect_probe_api:10m rate=10r/s;
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -259,8 +311,8 @@ server {
     include /etc/nginx/snippets/uniknect-probe-security.conf;
 
     client_max_body_size 1m;
-    client_body_timeout 15s;
-    client_header_timeout 15s;
+    client_body_timeout 10s;
+    client_header_timeout 10s;
     gzip on;
     gzip_comp_level 6;
     gzip_min_length 1024;
@@ -268,23 +320,22 @@ server {
     gzip_vary on;
     gzip_types text/plain text/css application/javascript text/javascript application/json application/geo+json;
 
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location ^~ /mqtt {
+        return 404;
+    }
+
     location /vendor/ {
         alias ${REMOTE_DIR}/web/vendor/;
         expires 30d;
         add_header Cache-Control "public, immutable";
     }
 
-    location /mqtt {
-        proxy_pass http://127.0.0.1:8083;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_read_timeout 3600s;
-    }
-
     location / {
-        limit_req zone=uniknect_probe_api burst=40 nodelay;
+        limit_req zone=uniknect_probe_api burst=25 nodelay;
         proxy_pass http://127.0.0.1:8088;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;

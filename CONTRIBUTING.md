@@ -31,7 +31,8 @@ python3 tools/build_standalone_web.py
 以下内容已经被 `.gitignore` 忽略，提交前还是建议用 `git status` 再扫一眼：
 
 - `*.db`、`*.db-wal`、`*.db-shm`、`*.csv`、`*.geojson` 等本地运行产物
-- 你的真实云服务器 IP、私有域名、SSH 配置别名或 MQTT 账号密码
+- `micropython/cell_probe/secrets_local.py`、`*.pem` 以外的私有证书或凭据文件
+- 你的真实云服务器 IP、私有源站域名、SSH 配置别名、偏移常量或 MQTT 账号密码
 - 带有家庭或公司精确位置的真实 GPS 轨迹（写测试用例请使用公开地标坐标）
 
 ### 4. 提交前跑一遍全量验收
@@ -40,7 +41,7 @@ python3 tools/build_standalone_web.py
 
 ```bash
 ./scripts/verify_acceptance.sh
-python3 -m pytest -v tests/test_probe_pipeline.py
+python3 -m pytest -v tests/
 ```
 
 ## 分支与提交信息建议

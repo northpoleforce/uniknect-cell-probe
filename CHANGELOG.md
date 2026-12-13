@@ -2,6 +2,16 @@
 
 本文件记录项目的版本发布与关键工程改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.3.0] - 2026-12-13
+
+### 端到端加密、部署加固与文档重构
+
+- 设备端固件（`micropython/cell_probe/cell_probe.py`、`config.py`）新增 MQTTS TLS 8883 强证书校验（`tls.CERT_REQUIRED`）支持，内置 Let's Encrypt 公共根证书 `isrg_ca.pem`（优先匹配轻量 ECDSA `ISRG Root X2` 加速 Cortex-M4 握手，保留 `ISRG Root X1` 兜底）；新增本地覆盖模板 `secrets_local.example.py`（自动排除在 Git 与刷机脚本之外）；默认禁用远程 `clear_trip` 指令。
+- `tools/deploy_probe.py` 支持同步刷入 `.pem` 根证书文件并跳过 `*.example.py` 模板。
+- `scripts/deploy_cloud.sh` 全面升级：补齐 `UMask=0077`、`CapabilityBoundingSet=`、`PrivateUsers=yes`、`MemoryDenyWriteExecute=yes`、`SystemCallFilter=@system-service` 等完整 systemd 沙箱；Nginx 新增裸 IP/未知 SNI `ssl_reject_handshake on` 与 `444` 黑洞、移除默认 `/mqtt` 匿名 WebSocket、收敛 `/vec-ofm/` 为单域 CORS、保留 443 ACME 续签路径；移除已废弃的 `scripts/harden_mosquitto.sh`。
+- 新增 2 项安全回归测试（累计 39 项 `pytest` 全通过）。
+- 全量更新根目录 `README.md` 与 `docs/` 下全部 7 篇文档，补充在线只读脱敏演示入口、MQTTS 8883 双密码隔离、Cloudflare 藏源与源站 mTLS 防绕过实战及 2 条新工程排错记录。
+
 ## [1.2.0] - 2026-12-13
 
 ### 新增与安全分级

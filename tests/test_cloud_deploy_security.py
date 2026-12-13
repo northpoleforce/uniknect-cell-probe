@@ -115,3 +115,23 @@ def test_deploy_health_check_sends_configured_token_without_logging_it(tmp_path)
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_deploy_cloud_hardens_nginx_and_avoids_public_mqtt_ws():
+    script = (ROOT / 'scripts/deploy_cloud.sh').read_text(encoding='utf-8')
+    assert 'Access-Control-Allow-Origin "*"' not in script
+    assert 'proxy_pass http://127.0.0.1:8083' not in script
+    assert 'ssl_reject_handshake on;' in script
+    assert 'UMask=0077' in script
+    assert 'CapabilityBoundingSet=' in script
+
+
+def test_firmware_tls_fails_closed_without_ca_and_blocks_remote_clear_by_default():
+    source = (ROOT / 'micropython/cell_probe/cell_probe.py').read_text(encoding='utf-8')
+    cfg = (ROOT / 'micropython/cell_probe/config.py').read_text(encoding='utf-8')
+    assert 'ALLOW_REMOTE_CLEAR_TRIP = False' in cfg
+    assert 'MQTT_TLS_VERIFY = True' in cfg
+    assert 'raise RuntimeError("TLS CA file missing: "' in source
+    assert 'clear_trip_disabled' in source
+    deploy = (ROOT / 'tools/deploy_probe.py').read_text(encoding='utf-8')
+    assert '.example.py' in deploy
