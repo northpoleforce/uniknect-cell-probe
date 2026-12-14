@@ -9,4 +9,12 @@ from cell_probe import CellProbeApp
 
 if __name__ == "__main__":
     app = CellProbeApp()
-    app.run()
+    try:
+        app.run()
+    except Exception as e:
+        print("[FATAL]", e)
+        try:
+            app.sensors.show_boot_status("FATAL ERR", str(e))
+        except Exception:
+            pass
+        raise

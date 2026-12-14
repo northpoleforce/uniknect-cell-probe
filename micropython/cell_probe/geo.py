@@ -125,3 +125,77 @@ def format_iso_utc(dt_tuple):
     """将时间元组格式化为 ISO-8601 UTC 字符串。"""
     y, m, d, hh, mm, ss = dt_tuple[:6]
     return "%04d-%02d-%02dT%02d:%02d:%02dZ" % (y, m, d, hh, mm, ss)
+
+
+_HTTP_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+
+
+def parse_http_date(date_val):
+    """解析 RFC 7231 HTTP Date 头，返回 UTC (year, month, day, hour, minute, second) 或 None。"""
+    if not date_val:
+        return None
+    try:
+        s = date_val.strip()
+        if "," in s:
+            s = s.split(",", 1)[1].strip()
+        parts = s.split()
+        if len(parts) < 4:
+            return None
+        day = int(parts[0])
+        month = _HTTP_MONTHS.get(parts[1])
+        year = int(parts[2])
+        hms = parts[3].split(":")
+        if len(hms) < 3:
+            return None
+        hour, minute, second = int(hms[0]), int(hms[1]), int(hms[2])
+        if month is None:
+            return None
+        if not (2024 <= year <= 2099 and 1 <= day <= 31 and 0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+            return None
+        return (year, month, day, hour, minute, second)
+    except Exception:
+        return None
+
+
+def sync_clock_via_http(hosts=("www.baidu.com", "connect.rom.miui.com", "example.com"), timeout_s=5):
+    """
+    通过纯 ASCII HTTP HEAD 响应 Date 头获取当前 UTC 时间。
+    用于在冷上电后（STM32 RTC 回到 2015 年且尚未 GNSS 定位时）立即校时，
+    避免 MQTTS TLS 证书验签报 'The certificate validity starts in the future'。
+    返回 (ok: bool, dt_tuple_or_None, source_or_err: str)。
+    """
+    try:
+        import usocket as socket
+    except ImportError:
+        import socket
+
+    last_err = "no hosts"
+    for host in hosts:
+        sock = None
+        try:
+            addr = socket.getaddrinfo(host, 80)[0][-1]
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout_s)
+            sock.connect(addr)
+            req = "HEAD / HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n" % host
+            sock.send(req.encode("ascii"))
+            raw = sock.recv(512)
+            txt = raw.decode("utf-8", "ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            for line in txt.split("\r\n"):
+                if line.lower().startswith("date:"):
+                    dt = parse_http_date(line.split(":", 1)[1])
+                    if dt is not None:
+                        return True, dt, "http:" + host
+            last_err = "no Date header from " + host
+        except Exception as e:
+            last_err = "%s:%s" % (host, e)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+    return False, None, last_err

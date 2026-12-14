@@ -24,7 +24,27 @@ class _QuectelFileBackend:
             except Exception:
                 return False
 
+    def _exact_file_size(self, path):
+        """
+        优先按精确文件名调用 File.listdir(path) 查询单文件信息。
+        实机验证 EC200U 的 File.listdir('*') 在文件数超过 7 个时会截断列表，
+        直接传精确路径（AT+QFLST="<path>"）可准确命中任意位置的文件。
+        """
+        name = path[3:] if path.startswith("SD:") else path
+        try:
+            for info in self._File.listdir(path):
+                iname = info.name()
+                if iname == path or iname == name or iname.endswith(":" + name):
+                    sz = info.size()
+                    return sz if sz >= 0 else 0
+        except Exception:
+            pass
+        return None
+
     def exists(self, path):
+        sz = self._exact_file_size(path)
+        if sz is not None:
+            return True
         prefix = "SD:*" if path.startswith("SD:") else "*"
         name = path[3:] if path.startswith("SD:") else path
         try:
@@ -36,16 +56,30 @@ class _QuectelFileBackend:
             return False
 
     def file_size(self, path):
+        sz = self._exact_file_size(path)
+        if sz is not None:
+            return sz
         prefix = "SD:*" if path.startswith("SD:") else "*"
         name = path[3:] if path.startswith("SD:") else path
         try:
             for info in self._File.listdir(prefix):
                 if info.name() == name or info.name().endswith(":" + name):
-                    sz = info.size()
-                    return sz if sz >= 0 else 0
+                    s = info.size()
+                    return s if s >= 0 else 0
             return 0
         except Exception:
             return 0
+
+    def free_bytes(self, use_sd=False):
+        if use_sd:
+            return None
+        try:
+            stat = self._File.statvfs("UFS")
+            if stat and len(stat) >= 2:
+                return int(stat[1])
+        except Exception:
+            pass
+        return None
 
     def append_line(self, path, text):
         f = self._File.open(path, "a")
@@ -148,7 +182,13 @@ class ProbeStorage:
         """将采样字典序列化为单行 JSON 追加至离线队列。"""
         line = json.dumps(record_dict) + "\n"
         cur_size = self._b.file_size(self.data_file) if self._has_data else 0
-        if cur_size + len(line) > self.max_bytes:
+        free_fn = getattr(self._b, "free_bytes", None)
+        low_space = False
+        if callable(free_fn):
+            fb = free_fn(self.use_sd)
+            if fb is not None and fb < len(line) + 8192:
+                low_space = True
+        if cur_size + len(line) > self.max_bytes or low_space:
             # 轮转：保留最新窗口，避免 UFS/SD 写爆
             self._b.remove(self.old_file)
             self._b.remove(self.data_file)
@@ -227,7 +267,13 @@ class TripLog:
     def append(self, record_dict):
         line = json.dumps(record_dict) + "\n"
         cur_size = self.size_bytes()
-        if cur_size + len(line) > self.max_bytes:
+        free_fn = getattr(self._b, "free_bytes", None)
+        low_space = False
+        if callable(free_fn):
+            fb = free_fn(self.use_sd)
+            if fb is not None and fb < len(line) + 16384:
+                low_space = True
+        if cur_size + len(line) > self.max_bytes or low_space:
             self._b.remove(self.old_path)
             self._b.remove(self.file_path)
         self._b.append_line(self.file_path, line)

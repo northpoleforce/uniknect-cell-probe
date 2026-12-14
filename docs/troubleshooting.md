@@ -1,8 +1,8 @@
 # 实测踩坑记录与故障排查手册
 
-前面 8 条是硬件开发、外场实测和云端安全加固过程中实际撞过的坑，后面附一张常见报错速查表。
+前面 10 条是硬件开发、外场实测和云端安全加固过程中实际撞过的坑，后面附一张常见报错速查表。
 
-## 1. 开发与加固过程中踩过的 8 个工程坑
+## 1. 开发与加固过程中踩过的 10 个工程坑
 
 ### 坑 1：EC200U 的 `File.open(path, "a")` 会从文件头覆盖旧数据
 
@@ -68,6 +68,27 @@
 
 解决办法：确认开启 Cloudflare 区域级 `tls_client_auth = on`，源站 Nginx 配置 `ssl_verify_depth 2;`、`ssl_prefer_server_ciphers off;`、`ssl_session_tickets off;` 并显式指定现代高强度 AEAD `ssl_ciphers`（不降低安全等级），问题立即解决。
 
+### 坑 9：断电冷启动接充电宝时 MQTTS 报证书在未来生效、且 1.8 寸屏易卡白屏
+
+现象：接电脑调试一切正常，但拔电换接充电宝后，要么屏幕不亮，要么亮起后一直停在全白屏且云端收不到数据；连串口查看日志报 `[MQTT] connect failed: The certificate validity starts in the future`。
+
+原因：
+1. NUCLEO-F413ZH 在 `JP1=OFF` 下插充电宝无 USB 主机枚举，`U4 (ST890)` 关断导致 `+5V` 无输出（黑屏）；QADP 侧 `D201` 二极管又阻断了从载板向底板反送电。
+2. 即使短接 `JP1` 通电，旧版 `CellProbeApp.__init__()` 在初始化 LCD 与 `net.init()` 之前先调 `ProbeStorage()` 访问 EC200U，冷上电时 EC200U 尚未就绪易导致界面停在初始白屏。
+3. 断电后 STM32 RTC 退回 `2015-01-01`，室内尚未拿到 GNSS 定位时，`tls.CERT_REQUIRED` 校验证书有效期会直接拒绝 2026 年签发的证书。
+
+解决办法：
+- 户外用双口充电宝分接 QADP 与 NUCLEO `CN1` 并短接 `JP1`（详见 [portable-field-guide.md](portable-field-guide.md)）。
+- 固件调整冷启动顺序：开机第一步先初始化 ST7735 清黑屏并分阶段显示进度（`Init 4G -> Sync RTC -> Storage -> GNSS`），再带重试地执行 `net.init()` 与 4G HTTP `HEAD` 校时（`geo.sync_clock_via_http()`），等 RTC 校到当前年份且模组就绪后再初始化存储和发起 MQTTS 8883 握手。
+
+### 坑 10：EC200U `File.listdir("*")` 超过 7 个文件会截断导致 UFS 写满不轮转
+
+现象：模组内置 UFS 长期运行后报 `can not open or create file`，`File.statvfs("UFS")` 剩余空间为 `0`，但 `File.listdir("*")` 只列出前 7 个文件，根本看不到 `trip_log.jsonl`。
+
+原因：移远 MicroPython 底层 `File.listdir("*")` 对通配查询返回条数有截断上限（实测 7 条），一旦 UFS 里文件数超过 7 个，`storage.py` 靠通配列表查不到 `trip_log.jsonl` 的真实大小，误判为 0 字节而跳过自动轮转。
+
+解决办法：在 `storage.py` 中优先按精确文件名调用 `File.listdir(path)`（`AT+QFLST="trip_log.jsonl"` 不受截断影响），并结合 `File.statvfs("UFS")` 检测剩余空间，不足 16 KB 时提前轮转清理旧日志。
+
 ## 2. 常见故障速查表
 
 | 现象 | 常见原因 | 处理方式 |
@@ -80,4 +101,5 @@
 | 4G 一直注网失败 | 未接主天线、`S501` 拨错或流量卡欠费 | 确认 `J101` 拧紧 4G 主天线；核对 `S501`（`ESIM`/`USIM`），切换后断电重启 |
 | 手机点定位按钮提示权限被拒 | 非 HTTPS 访问或系统级定位开关未开 | 确认用 `https://` 访问；在系统设置中为浏览器开启精确位置权限 |
 | 接上 1.8 寸 LCD 屏幕后模组不断复位 | V1.0 旧载板模组复位脚与屏幕 CS 脚同占 D10 | 在 `config.py` 中设 `ENABLE_LCD = False` 并拆下屏幕，或更换 V1.1 载板 |
+| 接充电宝后屏幕全黑或全白 | 未给底板供电 / `JP1` 未短接 / 充电宝轻载关机 | 双口分别供 QADP 与 NUCLEO `CN1`、短接 `JP1`、开启充电宝小电流模式；核对底板绿灯 `LD6` |
 | 改完 `web/index.html` 后 CI 报 diff 失败 | 忘记同步重建单文件离线版 | 运行 `python3 tools/build_standalone_web.py` 并提交更新后的 `web/mobile_standalone.html` |

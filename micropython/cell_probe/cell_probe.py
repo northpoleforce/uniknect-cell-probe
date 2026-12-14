@@ -16,29 +16,23 @@ from probe_sensors import ProbeSensors
 class CellProbeApp:
     def __init__(self):
         Log().set_level(Log.NONE)
-        self.net = Network()
-        self.gnss = GNSS()
-        self.storage = ProbeStorage(
-            ufs_limit=config.UFS_MAX_CACHE_BYTES,
-            sd_limit=config.SD_MAX_CACHE_BYTES,
-        )
-        self.trip_log = None
-        if getattr(config, "ENABLE_TRIP_RECORDER", True):
-            self.trip_log = TripLog(
-                backend=self.storage._b,
-                use_sd=self.storage.use_sd,
-                ufs_limit=getattr(config, "UFS_MAX_TRIP_BYTES", 262144),
-                sd_limit=getattr(config, "SD_MAX_TRIP_BYTES", 4194304),
-            )
+        # 优先初始化 LCD 与板载 LED/传感器，确保户外冷上电 1~2 秒内立即清黑屏显示启动进度，
+        # 绝不因 EC200U 尚未冷启动完成而停留在全白屏。
         self.sensors = ProbeSensors(
             enable_lcd=config.ENABLE_LCD,
             enable_env=config.ENABLE_ENV_SENSORS,
             motion_threshold=config.MOTION_DELTA_THRESHOLD,
         )
+        self.sensors.pulse_sample_led()
+        self.net = Network()
+        self.gnss = GNSS()
+        self.storage = None
+        self.trip_log = None
+        self.net_ready = False
         self.mqtt = None
         self.seq = 0
         self.weak_streak = 0
-        self.rtc_synced = False
+        self.rtc_synced = time.localtime()[0] >= 2024
         self.motion_until_ms = 0
         self.last_sample_ms = 0
         self.gnss_started = False
@@ -60,22 +54,90 @@ class CellProbeApp:
         self._sync_sent = 0
         self._sync_max = 300
 
+    def _ensure_storage(self):
+        if self.storage is not None:
+            return True
+        try:
+            self.storage = ProbeStorage(
+                ufs_limit=config.UFS_MAX_CACHE_BYTES,
+                sd_limit=config.SD_MAX_CACHE_BYTES,
+            )
+            if getattr(config, "ENABLE_TRIP_RECORDER", True):
+                self.trip_log = TripLog(
+                    backend=self.storage._b,
+                    use_sd=self.storage.use_sd,
+                    ufs_limit=getattr(config, "UFS_MAX_TRIP_BYTES", 262144),
+                    sd_limit=getattr(config, "SD_MAX_TRIP_BYTES", 4194304),
+                )
+            print("[INIT] storage media:", self.storage.media_name)
+            if self.trip_log is not None:
+                print("[INIT] trip_log:", self.trip_log.file_path, "bytes=", self.trip_log.size_bytes())
+            return True
+        except Exception as e:
+            print("[INIT] storage deferred:", e)
+            self.storage = None
+            self.trip_log = None
+            return False
+
+    def _sync_rtc_via_http(self):
+        if self.rtc_synced and time.localtime()[0] >= 2024:
+            return True
+        try:
+            ok, dt, src = geo.sync_clock_via_http()
+            if ok and dt is not None:
+                machine.RTC().datetime((dt[0], dt[1], dt[2], 0, dt[3], dt[4], dt[5], 0))
+                self.rtc_synced = True
+                print("[RTC] synced via", src, "->", geo.format_iso_utc(dt))
+                return True
+            print("[RTC] http sync warn:", src)
+        except Exception as e:
+            print("[RTC] http sync err:", e)
+        return False
+
     def _init_network_and_gnss(self):
-        print("[INIT] storage media:", self.storage.media_name)
-        if self.trip_log is not None:
-            print("[INIT] trip_log:", self.trip_log.file_path, "bytes=", self.trip_log.size_bytes())
-        self.net.init()
-        if not self.net.query_usim():
-            print("[WARN] SIM card not ready; check S501 switch")
-        else:
+        # 1. 先初始化 4G 模组（带冷启动等待重试，兼容充电宝上电时 EC200U 5~12 秒启动窗口）
+        max_tries = 8
+        for attempt in range(1, max_tries + 1):
+            hint = "Check S204/J202" if attempt >= 4 else ("Try %d/%d" % (attempt, max_tries))
+            self.sensors.show_boot_status("1/4 Init 4G...", hint)
             try:
-                self.net.attach()
-                print("[NET] attached, IP:", self.net.get_ip())
+                if self.net.init():
+                    self.net_ready = True
+                    break
+            except Exception as e:
+                print("[NET] init retry %d/%d:" % (attempt, max_tries), e)
+            time.sleep(2)
+
+        # 2. 检测 SIM 与注网，并在冷上电 RTC<2024 时立刻通过 4G HTTP 校时（保证 MQTTS TLS 证书不过期）
+        if self.net_ready:
+            self.sensors.show_boot_status("2/4 Attach 4G...", "Query SIM/Net")
+            try:
+                if not self.net.query_usim():
+                    print("[WARN] SIM card not ready; check S501 switch")
+                else:
+                    self.net.attach()
+                    print("[NET] attached, IP:", self.net.get_ip())
+                    if not self.rtc_synced or time.localtime()[0] < 2024:
+                        self.sensors.show_boot_status("2/4 Sync RTC...", "4G HTTP Time")
+                        self._sync_rtc_via_http()
             except Exception as e:
                 print("[NET] initial attach deferred:", e)
+        else:
+            print("[NET] init deferred; will retry in main loop")
 
-        self.gnss_started = bool(self.gnss.start())
+        # 3. 模组就绪后再初始化 SD/UFS 双轨存储
+        self.sensors.show_boot_status("3/4 Storage...", "SD / UFS Probe")
+        self._ensure_storage()
+
+        # 4. 启动 GNSS 定位线程
+        self.sensors.show_boot_status("4/4 Start GNSS...", "Waiting fix...")
+        try:
+            self.gnss_started = bool(self.gnss.start())
+        except Exception as e:
+            print("[GNSS] start warn:", e)
+            self.gnss_started = False
         print("[GNSS] started:", self.gnss_started)
+        self.sensors.show_boot_status("Ready!", "Sampling...")
 
     def _on_mqtt_cmd(self, topic, msg):
         try:
@@ -112,12 +174,25 @@ class CellProbeApp:
         return ctx
 
     def _ensure_mqtt(self):
+        if not self.net_ready:
+            try:
+                self.net_ready = bool(self.net.init())
+            except Exception:
+                return False
+            if not self.net_ready:
+                return False
+
         if not self.net.is_connected():
             try:
                 if self.net.query_usim():
                     self.net.attach()
             except Exception:
                 return False
+
+        # MQTTS 启用证书校验时，冷启动若 RTC 仍在 2015 年需先通过 4G HTTP 校时，避免证书报未来生效
+        if getattr(config, "MQTT_USE_TLS", False) and getattr(config, "MQTT_TLS_VERIFY", True):
+            if time.localtime()[0] < 2024:
+                self._sync_rtc_via_http()
 
         if self.mqtt is None:
             try:
@@ -178,8 +253,8 @@ class CellProbeApp:
             "dev": config.DEVICE_ID,
             "event": event,
             "ts": geo.mp_ts_to_unix(time.time()),
-            "media": self.storage.media_name,
-            "queue_bytes": self.storage.pending_bytes(),
+            "media": self.storage.media_name if self.storage else "NONE",
+            "queue_bytes": self.storage.pending_bytes() if self.storage else 0,
             "trip_bytes": self.trip_log.size_bytes() if self.trip_log else 0,
             "trip_total": self.trip_total,
             "trip_fixed": self.trip_fixed,
@@ -270,7 +345,7 @@ class CellProbeApp:
             self._publish_status("sync_done")
 
     def _flush_backfill(self):
-        if not self.storage.has_pending():
+        if self.storage is None or not self.storage.has_pending():
             return 0
         if not self._ensure_mqtt():
             return 0
@@ -423,6 +498,13 @@ class CellProbeApp:
         return record, alert
 
     def run_once(self, is_moving, g_delta):
+        if self.storage is None and self.net_ready:
+            self._ensure_storage()
+        if not self.gnss_started and self.net_ready:
+            try:
+                self.gnss_started = bool(self.gnss.start())
+            except Exception:
+                pass
         record, alert = self._collect_sample(is_moving, g_delta)
         self.sensors.pulse_sample_led()
         self._update_edge_stats(record, alert)
@@ -437,13 +519,13 @@ class CellProbeApp:
         published = self._publish_payload(record)
         if published:
             self._flush_backfill()
-        else:
+        elif self.storage is not None:
             try:
                 self.storage.enqueue(record)
             except Exception as e:
                 print("[STORE] enqueue err:", e)
 
-        cache_bytes = self.storage.pending_bytes()
+        cache_bytes = self.storage.pending_bytes() if self.storage else 0
         trip_bytes = self.trip_log.size_bytes() if self.trip_log else 0
         online = published and self.net.is_connected()
         self.sensors.set_leds(

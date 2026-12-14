@@ -64,18 +64,40 @@ class ProbeSensors:
             print("[SENSOR] ADC init warn:", e)
 
     def _init_lcd(self):
+        # 冷上电时等待 5V->3.3V 与 LCD 复位电路稳定，失败自动重试一次，避免开机一直白屏
+        for attempt in range(2):
+            try:
+                if attempt == 0:
+                    time.sleep_ms(120)
+                else:
+                    time.sleep_ms(300)
+                from st7735 import LCD
+                spi = machine.SPI(1, baudrate=10000000, polarity=0, phase=0)
+                lcd = LCD(spi, dc_pin="F12", cs_pin="D14")
+                lcd.set_rotation(3)
+                lcd.fill_screen(lcd.BLACK)
+                lcd.show_string(0, 2, "Cell Probe v1.0", lcd.CYAN, lcd.BLACK, 16)
+                lcd.show_string(0, 28, "Booting...", lcd.YELLOW, lcd.BLACK, 12)
+                lcd.flush()
+                self.lcd = lcd
+                return
+            except Exception as e:
+                print("[LCD] init attempt %d warn:" % (attempt + 1), e)
+                self.lcd = None
+
+    def show_boot_status(self, stage, detail=""):
+        """开机初始化阶段在 LCD 实时显示进度，避免连接 4G/TLS 期间黑屏或白屏盲等。"""
+        if self.lcd is None:
+            return
         try:
-            from st7735 import LCD
-            spi = machine.SPI(1, baudrate=10000000, polarity=0, phase=0)
-            lcd = LCD(spi, dc_pin="F12", cs_pin="D14")
-            lcd.set_rotation(3)
-            lcd.fill_screen(lcd.BLACK)
-            lcd.show_string(0, 2, "Cell Probe v1.0", lcd.CYAN, lcd.BLACK, 16)
+            lcd = self.lcd
+            lcd.fill_rectangle(0, 22, 160, 106, lcd.BLACK)
+            lcd.show_string(0, 28, str(stage)[:24], lcd.YELLOW, lcd.BLACK, 12)
+            if detail:
+                lcd.show_string(0, 50, str(detail)[:24], lcd.WHITE, lcd.BLACK, 12)
             lcd.flush()
-            self.lcd = lcd
-        except Exception as e:
-            print("[LCD] skip:", e)
-            self.lcd = None
+        except Exception:
+            pass
 
     def read_motion(self):
         """

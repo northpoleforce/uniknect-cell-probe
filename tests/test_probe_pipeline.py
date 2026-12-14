@@ -684,3 +684,68 @@ def test_write_api_access_control_and_headers():
             httpd.shutdown()
             httpd.server_close()
             ctx.store.close()
+
+
+def test_http_date_parser_and_ufs_exact_lookup_and_cold_boot_order():
+    from storage import _QuectelFileBackend, TripLog
+
+    # 1. RFC 7231 HTTP Date 头解析（用于冷上电后 RTC 校时，避免 MQTTS 报证书在未来生效）
+    assert geo.parse_http_date("Mon, 14 Dec 2026 08:45:22 GMT") == (2026, 12, 14, 8, 45, 22)
+    assert geo.parse_http_date("14 Dec 2026 00:00:05 GMT") == (2026, 12, 14, 0, 0, 5)
+    assert geo.parse_http_date("Thu, 01 Jan 2015 00:00:00 GMT") is None
+    assert geo.parse_http_date("invalid") is None
+
+    # 2. 复现 EC200U File.listdir('*') 超过 7 个文件时截断：精确路径查询必须仍能读到真实大小
+    class _FakeInfo:
+        def __init__(self, n, s):
+            self._n = n
+            self._s = s
+
+        def name(self):
+            return self._n
+
+        def size(self):
+            return self._s
+
+    class _TruncatedQuectelFile:
+        def __init__(self):
+            self.files = {"UFS:f%d" % i: 100 for i in range(10)}
+            self.files["UFS:trip_log.jsonl"] = 252529
+            self.free = 4096
+
+        def listdir(self, pat):
+            if pat == "*":
+                # 模拟固件只返回前 7 项，故意漏掉后面的 trip_log.jsonl
+                return [_FakeInfo(k, v) for k, v in list(self.files.items())[:7]]
+            key = pat if pat.startswith("UFS:") else "UFS:" + pat
+            if key in self.files:
+                return [_FakeInfo(key, self.files[key])]
+            raise OSError("get file list failed")
+
+        def statvfs(self, vol):
+            return (1546508, self.free)
+
+    fake_cls = _TruncatedQuectelFile()
+    backend = _QuectelFileBackend(fake_cls)
+    assert backend.exists("trip_log.jsonl") is True
+    assert backend.file_size("trip_log.jsonl") == 252529
+    assert backend.exists("nonexistent.jsonl") is False
+    assert backend.free_bytes(False) == 4096
+
+    # 3. 确认 UFS 剩余空间不足时 TripLog 会先轮转清理再写入，避免 can not open or create file
+    mem = _MemFileBackend(has_sd=False)
+    mem.free_bytes = lambda use_sd=False: 4096
+    trip = TripLog(backend=mem, use_sd=False, ufs_limit=262144)
+    trip.append({"seq": 1, "rsrp": -90})
+    assert trip.size_bytes() > 0
+    # 再次写入时因剩余空间 < 16 KB，会先清旧文件再写入单条，大小保持单行而非无限增长
+    trip.append({"seq": 2, "rsrp": -88})
+    items, _, _ = trip.read_chunk_items(0, 10)
+    assert [x["seq"] for x in items] == [2]
+
+    # 4. 确认 cell_probe.py 冷启动顺序：先初始化 LCD(ProbeSensors)，再 net.init() 与 HTTP 校时，最后初始化存储
+    cp_src = open(os.path.join(ROOT, "micropython", "cell_probe", "cell_probe.py"), encoding="utf-8").read()
+    init_body = cp_src.split("def __init__(self):", 1)[1].split("def _ensure_storage", 1)[0]
+    assert "ProbeSensors(" in init_body
+    assert "ProbeStorage(" not in init_body
+    assert "_sync_rtc_via_http" in cp_src

@@ -2,6 +2,15 @@
 
 本文件记录项目的版本发布与关键工程改动。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.3.1] - 2026-12-14
+
+### 户外充电宝冷启动、HTTP 校时与 UFS 检索修复
+
+- 调整设备端启动顺序（`cell_probe.py`、`probe_sensors.py`、`main.py`）：开机第一时间初始化 ST7735 屏幕清黑底并分阶段显示进度（`Init 4G -> Sync RTC -> Storage -> GNSS`），再带冷启动等待重试地执行 `net.init()`，解决充电宝冷上电时 EC200U 尚未就绪导致白屏卡死的问题。
+- 新增 `geo.parse_http_date()` 与 `geo.sync_clock_via_http()`，4G 注网后立即通过纯 ASCII HTTP `HEAD` 响应 `Date` 头校准 STM32 RTC，根治断电重启后 RTC 退回 2015 年导致 MQTTS 8883 报 `certificate validity starts in the future` 的问题。
+- 修复 `storage.py` 受 EC200U `File.listdir("*")` 7 条截断限制的隐患：改用精确文件名 `File.listdir(path)` 查询大小并新增 UFS 低空间自动轮转保护。
+- 补充对应回归单元测试（累计 40 项 `pytest` 全通过），并在 `docs/portable-field-guide.md` 与 `docs/troubleshooting.md` 补全 NUCLEO `JP1` / `E5V` 户外双路供电接线与排错说明。
+
 ## [1.3.0] - 2026-12-13
 
 ### 端到端加密、部署加固与文档重构
